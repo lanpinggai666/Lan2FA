@@ -1,0 +1,43 @@
+# Visual Studio / MSBuild build outputs & intermediates
+.vs/
+packages/
+x64/
+x86/
+ARM64/
+Debug/
+Release/
+obj/
+bin/
+Generated Files/
+Lan2FA/Lan2FA/
+Lan2FA/x64/
+Lan2FA/ARM64/
+Lan2FA/Win32/
+Lan2FA/obj/
+Lan2FA/Generated Files/
+Lan2FA.Tests/build/
+*.user
+*.suo
+*.pdb
+*.ipdb
+*.iobj
+*.ilk
+*.obj
+*.pch
+*.ipch
+*.log
+*.tlog
+*.lastbuildstate
+*.winmd
+*.pri
+*.exp
+*.lib
+*.res
+*.aps
+
+# Local user vault, encrypted backups & AI prompt notes
+*.lanp
+vault.dat
+sync_cred.dat
+settings.json
+*_PROMPT.md

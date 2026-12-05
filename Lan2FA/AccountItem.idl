@@ -1,0 +1,43 @@
+namespace Lan2FA
+{
+    runtimeclass AccountItem : Microsoft.UI.Xaml.Data.INotifyPropertyChanged
+    {
+        AccountItem();
+
+        String Id { get; };
+        String DisplayTitle { get; };
+        String DisplaySubtitle { get; };
+        Microsoft.UI.Xaml.Visibility HasSubtitle { get; };
+        String Monogram { get; };
+        String GroupTag { get; };
+        Microsoft.UI.Xaml.Visibility HasGroupTag { get; };
+        String TypeBadge { get; };
+        Microsoft.UI.Xaml.Visibility ShowTypeBadge { get; };
+
+        Microsoft.UI.Xaml.Media.Brush AvatarBrush { get; };
+        Microsoft.UI.Xaml.Media.ImageSource LogoSource { get; };
+        Microsoft.UI.Xaml.Visibility HasLogoImage { get; };
+        Microsoft.UI.Xaml.Visibility HasMonogram { get; };
+
+        Boolean IsFavorite { get; set; };
+        String FavoriteGlyph { get; };
+        Microsoft.UI.Xaml.Media.Brush FavoriteBrush { get; };
+
+        Boolean IsHotp { get; };
+        Microsoft.UI.Xaml.Visibility TotpVisibility { get; };
+        Microsoft.UI.Xaml.Visibility HotpVisibility { get; };
+
+        String RawCode { get; };
+        String DisplayCode { get; };
+        String NextCodeHint { get; };
+        Microsoft.UI.Xaml.Visibility NextCodeVisibility { get; };
+
+        Double RingDashOffset { get; };
+        String RemainingText { get; };
+        Microsoft.UI.Xaml.Media.SolidColorBrush TimerBrush { get; };
+
+        String CopyGlyph { get; };
+        String CopyTooltip { get; };
+        Boolean IsRevealed { get; set; };
+    }
+}

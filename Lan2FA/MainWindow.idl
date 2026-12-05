@@ -1,0 +1,11 @@
+import "AccountItem.idl";
+
+namespace Lan2FA
+{
+    [default_interface]
+    runtimeclass MainWindow : Microsoft.UI.Xaml.Window
+    {
+        MainWindow();
+        Windows.Foundation.Collections.IObservableVector<AccountItem> DisplayedAccounts { get; };
+    }
+}
