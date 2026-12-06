@@ -7,7 +7,7 @@
 
   一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Web三端同步，支持自部署同步服务。
   
-[![最新版本](https://img.shields.io/github/v/release/lanpinggai/Lan2FA?include_prereleases&sort=semver&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=2f80ed)](https://github.com/lanpinggai666/Lan2FA/releases)
+[![最新版本](https://img.shields.io/github/v/release/lanpinggai666/Lan2FA?include_prereleases&sort=semver&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=2f80ed)](https://github.com/lanpinggai666/Lan2FA/releases)
 [![下载量](https://img.shields.io/github/downloads/lanpinggai666/Lan2FA/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&color=2ea44f)](https://github.com/lanpinggai666/Lan2FA/releases)
 [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2010%20%2F%2011%20(x64%20%C2%B7%20ARM64)-0078D4)](#-系统要求)
 [![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-A42E2B?logo=gnu&logoColor=white)](LICENSE)
