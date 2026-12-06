@@ -128,16 +128,26 @@ jobs:
             /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
             /m /v:minimal
 
-      - name: Stage unpackaged self-contained app & bundle MSVC CRT
+      - name: Stage trimmed self-contained app & bundle MSVC CRT
         shell: pwsh
         run: |
           $srcDir = Join-Path $PWD 'Lan2FA\x64\Release\Lan2FA'
           $stageDir = Join-Path $PWD 'dist\unpackaged'
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          # Copy runtime output excluding debug symbols & import libraries
-          robocopy $srcDir $stageDir /E /XF *.pdb *.lib *.exp *.ipdb *.iobj *.winmd /NFL /NDL /NJH /NJS
+          # Copy runtime output excluding debug symbols, metadata, and unused components
+          robocopy $srcDir $stageDir /E `
+            /XF *.pdb *.lib *.exp *.ipdb *.iobj *.winmd `
+                Microsoft.Web.WebView2.Core.dll `
+                Microsoft.UI.Xaml.Phone.dll `
+                Microsoft.WindowsAppRuntime.Bootstrap.dll `
+            /NFL /NDL /NJH /NJS
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+
+          # Keep only zh-CN / zh-TW / zh-HK / en-US MUI resource folders + Assets + Microsoft.UI.Xaml
+          $keepDirs = @('Assets', 'Microsoft.UI.Xaml', 'zh-CN', 'zh-TW', 'zh-HK', 'en-US')
+          Get-ChildItem $stageDir -Directory | Where-Object { $_.Name -notin $keepDirs } | Remove-Item -Recurse -Force
+          Remove-Item (Join-Path $stageDir 'Microsoft.UI.Xaml\Assets\map.html') -Force -EA SilentlyContinue
 
           # Bundle app-local x64 MSVC CRT DLLs so installer works on fresh Windows PCs
           $crtDir = '${{ steps.env.outputs.crt_dir }}'
@@ -151,7 +161,8 @@ jobs:
               throw "Missing expected runtime asset in staged unpackaged dir: $req"
             }
           }
-          Write-Host "Staged $((Get-ChildItem $stageDir -Recurse -File).Count) files in $stageDir"
+          $totalMB = [math]::Round(((Get-ChildItem $stageDir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 2)
+          Write-Host "Staged $((Get-ChildItem $stageDir -Recurse -File).Count) files ($totalMB MB uncompressed) in $stageDir"
 
       # ========================================================================
       # 2. Prepare Code-Signing Certificate (Real Secret OR Self-Signed Fallback)
@@ -264,7 +275,7 @@ jobs:
           Write-Host "Created: $portableZip"
 
       # ========================================================================
-      # 4. Build & Sign Self-Contained MSIX Package (x64)
+      # 4. Build & Sign Framework-Dependent MSIX Package (x64, ~1.5 MB Store-ready)
       # ========================================================================
       - name: Patch Package.appxmanifest Version & Publisher
         shell: pwsh
@@ -276,7 +287,7 @@ jobs:
           $xml.Save($manifestPath)
           Write-Host "Updated Package.appxmanifest -> Version=$($xml.Package.Identity.Version), Publisher=$($xml.Package.Identity.Publisher)"
 
-      - name: Build Self-Contained MSIX Package (x64)
+      - name: Build Framework-Dependent MSIX Package (x64)
         shell: pwsh
         run: |
           $appxOutDir = Join-Path $PWD 'dist\msix-out\'
@@ -289,7 +300,7 @@ jobs:
             /p:Platform=x64 `
             /p:WindowsPackageType=MSIX `
             /p:AppxPackage=true `
-            /p:WindowsAppSDKSelfContained=true `
+            /p:WindowsAppSDKSelfContained=false `
             /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
             /v:minimal
 
@@ -299,7 +310,7 @@ jobs:
             /p:Platform=x64 `
             /p:WindowsPackageType=MSIX `
             /p:AppxPackage=true `
-            /p:WindowsAppSDKSelfContained=true `
+            /p:WindowsAppSDKSelfContained=false `
             /p:GenerateAppxPackageOnBuild=true `
             /p:AppxBundle=Never `
             /p:AppxPackageSigningEnabled=false `

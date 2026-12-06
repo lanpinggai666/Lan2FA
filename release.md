@@ -6,9 +6,9 @@
 
 | 安装方式 | 文件名 | 说明 |
 | --- | --- | --- |
-| **Inno Setup 安装器（推荐）** | `Lan2FA-Setup-{{VERSION}}-x64.exe` | 一键安装与卸载，支持无管理员权限安装，升级自动保留 `%LOCALAPPDATA%\Lan2FA` 本地加密库 |
-| **MSIX 安装包** | `Lan2FA-{{VERSION}}-x64.msix` | 原生 Windows 11 MSIX 封装（如非商店签名版本，安装前需先将附带的 `.cer` 证书导入「本地计算机 → 受信任的根证书颁发机构」） |
-| **免安装便携版** | `Lan2FA-Portable-{{VERSION}}-x64.zip` | 解压后直接运行 `Lan2FA.exe` |
+| **Inno Setup 安装器（推荐）** | `Lan2FA-Setup-{{VERSION}}-x64.exe` | 已内置精简版 Windows App Runtime，离线开箱即用；支持无管理员权限安装，升级自动保留 `%LOCALAPPDATA%\Lan2FA` 本地加密库 |
+| **MSIX 安装包（轻量商店版）** | `Lan2FA-{{VERSION}}-x64.msix` | 框架依赖极简包（约 1~2 MB），适合 Microsoft Store 或已安装 Windows App Runtime 2.4 的设备（侧载非商店签名包时需先信任附带的 `.cer` 证书） |
+| **免安装便携版** | `Lan2FA-Portable-{{VERSION}}-x64.zip` | 内置精简运行库，解压后直接运行 `Lan2FA.exe` |
 
 ### 主要特性
 - 原生 WinUI 3 + C++20，支持 Mica / Mica Alt / Acrylic 材质与深浅色实时切换
