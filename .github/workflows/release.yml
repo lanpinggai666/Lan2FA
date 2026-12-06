@@ -44,6 +44,7 @@ jobs:
             $ver = "${{ inputs.version }}" -replace '^v', ''
             $tag = "v$ver"
             $publish = "${{ inputs.publish_release }}".ToLower()
+            if ([string]::IsNullOrWhiteSpace($publish)) { $publish = 'true' }
             $prerelease = "${{ inputs.prerelease }}".ToLower()
           }
 

@@ -33,7 +33,7 @@
       <uap:VisualElements
         DisplayName="Lan2FA"
         Description="Lan2FA - Native Windows 11 Fluent 2FA Authenticator"
-        BackgroundColor="#FFFFFF"
+        BackgroundColor="transparent"
         Square150x150Logo="Assets\Package\Square150x150Logo.png"
         Square44x44Logo="Assets\Package\Square44x44Logo.png">
         <uap:DefaultTile
