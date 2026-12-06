@@ -5,40 +5,41 @@
 <h1 align="center">Lan2FA</h1>
 
 <p align="center">
-  原生 Windows 11 双因素认证（2FA / MFA）桌面验证器 · WinUI 3 + C++20 (C++/WinRT) · Fluent Design System 2
+  一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Web三端同步，支持自部署同步服务。
 </p>
+[![最新版本](https://img.shields.io/github/v/release/lanpinggai/Lan2FA?include_prereleases&sort=semver&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=2f80ed)](https://github.com/lanpinggai666/Lan2FA/releases)
+[![下载量](https://img.shields.io/github/downloads/lanpinggai666/Lan2FA/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&color=2ea44f)](https://github.com/lanpinggai666/Lan2FA/releases)
+[![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2010%20%2F%2011%20(x64%20%C2%B7%20ARM64)-0078D4)](#-系统要求)
+[![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-A42E2B?logo=gnu&logoColor=white](LICENSE)
+
+<a href="https://trendshift.io/repositories/310031?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-310031" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/310031/daily" alt="Ray-lea/Argus | Trendshift" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/310031?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-310031" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/310031/daily?language=Rust" alt="Ray-lea/Argus | Trendshift Rust" width="250" height="55"/></a>
+
+[特性](#-特性/Features) · [构建与运行](#-构建与运行) · [注意事项](#-注意事项) · [交流与反馈](#-交流与反馈)
 
 ---
 
-## 核心特性
+## 相关项目
+[Lan2FA_Web](https://github.com/lanpinggai666/Lan2FA_Web)
+[Lan2FA_Android](https://github.com/lanpinggai666/Lan2FA_Android)
+---
 
-### 原生 Windows 11 Fluent Design System 2
-- **材质与主题**：支持 **Mica / Mica Alt / Desktop Acrylic** 背景材质与 **跟随系统 / 浅色 / 深色** 主题实时切换（同步 DWM 深色标题栏与弹窗主题）。
-- **丝滑 GPU 合成动效**：基于 Composition API 的 Fluent Decelerate 页面切换、弹窗与悬停动效，自动遵循系统「动画效果」开关。
-- **57 家主流服务商高清 SVG 图标**：内置经核实支持 2FA 的 57 家官方矢量 SVG 图标，并提供夜间深色模式专属变体与半透明玻璃底衬；同时支持自定义本地图片与远程域名 Favicon 缓存。
-- **简洁统一的排印与倒计时**：系统无衬线字体配合等宽数字对齐（Tabular Numerals），平滑圆形倒计时环（剩余 ≤7 秒琥珀提醒、≤3 秒红色预警，剩余 ≤5 秒预览下一组验证码）。
+## 特性/Features
 
-### 完整的 2FA / MFA 协议与导入方式
-- **协议支持**：基于 Windows 原生 CNG（`bcrypt.lib`）实现 **TOTP (RFC 6238)**、**HOTP (RFC 4226)** 与 **Steam Guard（5 位）**，支持 SHA-1 / SHA-256 / SHA-512 及自定义位数与周期。
-- **多渠道快速导入**：
-  - **框选截屏扫码 (`Ctrl+Shift+S`)** 与 **全屏自动扫描 (`Ctrl+Shift+A`)**：高 DPI 多屏截屏遮罩，自动适配暗色反色二维码。
-  - **摄像头实时扫码**：基于 `MediaCapture` + `MediaFrameReader` 实时识别单个或批量迁移二维码。
-  - **批量导入**：支持 **Google Authenticator 迁移码 (`otpauth-migration://`)** Protobuf 解码、多选/拖拽二维码图片、剪贴板粘贴 (`Ctrl+V`)、多行 `otpauth://` / `steam://`、`Lan2FA / Aegis / 2FAS JSON` 以及加密备份 **`.lanp`** 文件。
+- 采用Fluent System Design
+- 支持多端同步
+- 由C++写成，性能高，占用低
+- 代码完全由Gemini 4 Neon 写成，无人工成分，可靠安全
+- 支持添加多个账户，支持提前显示下一组验证码
+- 支持应用锁，支持Windows Hello
+- 多端同步服务可由自己搭建
+- 其它特性等你发现～
+---
 
-### 端到端加密云同步（独立「同步」页）
-- **官方与自部署双模式**：支持官方云同步服务（`https://2fa.lanpinggai.top`，RFC 8252 浏览器 OAuth 2.0 + PKCE `S256`）及自部署 PHP + MySQL 服务（网页 OAuth 或 API Key）。
-- **三态跨端应用锁同步策略**（同一设备验证一次后经 DPAPI 加密缓存）：
-  - **未开启应用锁**：全程免输密码，通过受保护的每账户密钥本地 AES-256-GCM 加密同步。
-  - **仅开启应用密码锁**：直接使用应用锁密码端到端加密同步，修改应用密码自动重加密云端。
-  - **任一端启用 Windows Hello**：使用独立同步密码进行跨端零知识端到端加密与验证。
-- **双向合并**：基于 `updatedAt` 的 LWW 合并 + 90 天删除墓碑（Tombstones）与跨端自动去重，HTTPS 强制 TLS 1.2/1.3 传输且服务端零明文。
+## 注意事项
 
-### 本地安全与隐私保护
-- **DPAPI 加密存储**：本地金库（`vault.dat`）与同步凭据（`sync_cred.dat`）均由 Windows DPAPI (`CryptProtectData`) 绑定当前用户加密保存至 `%LOCALAPPDATA%\Lan2FA\`，磁盘零明文。
-- **可选应用锁**：默认关闭，可在设置中按需开启 **Windows Hello**（生物识别 / PIN）和/或 **应用密码**（PBKDF2-HMAC-SHA256 200,000 次迭代），支持启动锁、最小化锁、空闲自动锁及锁屏立即内存清零（`SecureZeroMemory`）。
-- **加密备份 `.lanp`**：仅提供密码加密导出（PBKDF2-HMAC-SHA256 300,000 次 + AES-256-GCM + 40 字节头部 AAD 防篡改）。
-- **隐私隐藏模式**：点击复制静默复制且提示栏绝不泄露明文；点击掩码区临时显示 5 秒后自动回隐（失焦、切页、周期切换或二次点击立即隐藏），默认开启防截屏窗口保护（`WDA_EXCLUDEFROMCAPTURE`）。
-
+1. 本项目自带的同步服务（蓝屏钙的云同步服务），因各种原因，导致它不是那么可靠（我会尽力保障可靠性）。还可能跑路(bushi)，有条件的人推荐自己部署～
+2. 本项目所附带的服务商logo，是其对应公司/组织/单位的注册商标。若您作为公司/组织/单位的授权代表，认为此行为不妥，请提交Issue，我会尽快解决。
 ---
 
 ## 构建与运行
@@ -53,9 +54,12 @@
 msbuild Lan2FA\Lan2FA.vcxproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64 /m
 ```
 
-构建产物位于 `Lan2FA\x64\Release\Lan2FA\Lan2FA.exe`，支持非打包直接运行。
+
 
 ---
+
+## 交流与反馈
+欢迎提交Issue，PR。我会尽快督促哈基米解决～
 
 ## 开源许可
 
