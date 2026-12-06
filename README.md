@@ -2,7 +2,7 @@
   <img src="Lan2FA/Assets/logo.svg" width="96" height="96" alt="Lan2FA Logo" />
 
 
-#Lan2FA
+# Lan2FA
 
 
   一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Web三端同步，支持自部署同步服务。
