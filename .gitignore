@@ -15,7 +15,11 @@ Lan2FA/ARM64/
 Lan2FA/Win32/
 Lan2FA/obj/
 Lan2FA/Generated Files/
+Lan2FA/AppPackages/
 Lan2FA.Tests/build/
+dist/
+packaging/inno/ChineseSimplified.isl
+packaging/inno/Output/
 *.user
 *.suo
 *.pdb

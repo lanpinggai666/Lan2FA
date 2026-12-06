@@ -1,0 +1,393 @@
+name: Release (MSIX & Inno Setup)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.0, without leading v)'
+        required: true
+        default: '1.0.0'
+      prerelease:
+        description: 'Mark as pre-release'
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Create/update GitHub Release (uncheck for dry-run artifact build only)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build x64 (MSIX + Inno Setup)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version & build metadata
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            $ver = $tag -replace '^v', ''
+            $publish = 'true'
+            $prerelease = ($ver -match '-').ToString().ToLower()
+          } else {
+            $ver = "${{ inputs.version }}" -replace '^v', ''
+            $tag = "v$ver"
+            $publish = "${{ inputs.publish_release }}".ToLower()
+            $prerelease = "${{ inputs.prerelease }}".ToLower()
+          }
+
+          # Normalize MSIX 4-part numeric version: Major.Minor.Patch.0
+          $cleanNums = ($ver -split '-')[0]
+          $parts = @($cleanNums -split '\.')
+          while ($parts.Count -lt 3) { $parts += '0' }
+          $msixVersion = "$($parts[0]).$($parts[1]).$($parts[2]).0"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "msix_version=$msixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          Write-Host "Tag:          $tag"
+          Write-Host "App Version:  $ver"
+          Write-Host "MSIX Version: $msixVersion"
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup NuGet
+        uses: nuget/setup-nuget@v2
+
+      - name: Detect Windows SDK & VC++ Redist paths
+        id: env
+        shell: pwsh
+        run: |
+          $kitsBinRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $sdkDir = Get-ChildItem $kitsBinRoot -Directory |
+            Where-Object { $_.Name -match '^10\.0\.\d+\.0$' -and (Test-Path (Join-Path $_.FullName 'x64\signtool.exe')) } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $sdkDir) { throw "No Windows 10/11 SDK found under $kitsBinRoot" }
+
+          # Prefer 10.0.26100.0 if installed, else newest available
+          $sdk26100 = Join-Path $kitsBinRoot '10.0.26100.0'
+          if (Test-Path (Join-Path $sdk26100 'x64\signtool.exe')) {
+            $sdkVersion = '10.0.26100.0'
+            $sdkBinX64 = Join-Path $sdk26100 'x64'
+          } else {
+            $sdkVersion = $sdkDir.Name
+            $sdkBinX64 = Join-Path $sdkDir.FullName 'x64'
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crtDir = Get-ChildItem "$vsInstall\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+            Sort-Object FullName -Descending | Select-Object -First 1
+
+          "sdk_version=$sdkVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sdk_bin=$sdkBinX64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "crt_dir=$($crtDir.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          Write-Host "Windows SDK: $sdkVersion ($sdkBinX64)"
+          Write-Host "MSVC CRT:    $($crtDir.FullName)"
+
+      - name: Restore NuGet packages
+        shell: pwsh
+        run: |
+          msbuild Lan2FA\Lan2FA.vcxproj `
+            /t:Restore `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /m /v:minimal
+
+      # ========================================================================
+      # 1. Build Self-Contained Unpackaged Release (for Inno Setup & Portable ZIP)
+      # ========================================================================
+      - name: Build Self-Contained Unpackaged Release (x64)
+        shell: pwsh
+        run: |
+          msbuild Lan2FA\Lan2FA.vcxproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:WindowsPackageType=None `
+            /p:AppxPackage=false `
+            /p:WindowsAppSDKSelfContained=true `
+            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /m /v:minimal
+
+      - name: Stage unpackaged self-contained app & bundle MSVC CRT
+        shell: pwsh
+        run: |
+          $srcDir = Join-Path $PWD 'Lan2FA\x64\Release\Lan2FA'
+          $stageDir = Join-Path $PWD 'dist\unpackaged'
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          # Copy runtime output excluding debug symbols & import libraries
+          robocopy $srcDir $stageDir /E /XF *.pdb *.lib *.exp *.ipdb *.iobj *.winmd /NFL /NDL /NJH /NJS
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+
+          # Bundle app-local x64 MSVC CRT DLLs so installer works on fresh Windows PCs
+          $crtDir = '${{ steps.env.outputs.crt_dir }}'
+          if ($crtDir -and (Test-Path $crtDir)) {
+            Copy-Item (Join-Path $crtDir '*.dll') -Destination $stageDir -Force
+          }
+
+          # Verify essential assets exist in staging folder
+          foreach ($req in @('Lan2FA.exe', 'Assets\logo.svg', 'Assets\app.ico', 'Assets\Providers\github.svg')) {
+            if (-not (Test-Path (Join-Path $stageDir $req))) {
+              throw "Missing expected runtime asset in staged unpackaged dir: $req"
+            }
+          }
+          Write-Host "Staged $((Get-ChildItem $stageDir -Recurse -File).Count) files in $stageDir"
+
+      # ========================================================================
+      # 2. Prepare Code-Signing Certificate (Real Secret OR Self-Signed Fallback)
+      # ========================================================================
+      - name: Prepare signing certificate
+        id: cert
+        shell: pwsh
+        env:
+          MSIX_CERT_BASE64: ${{ secrets.MSIX_CERT_BASE64 }}
+          MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
+        run: |
+          $certDir = Join-Path $env:RUNNER_TEMP 'lan2fa-cert'
+          New-Item -ItemType Directory -Force -Path $certDir | Out-Null
+          $pfxPath = Join-Path $certDir 'signing.pfx'
+          $cerPath = Join-Path $PWD "dist\Lan2FA-${{ steps.meta.outputs.version }}-SelfSigned.cer"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:MSIX_CERT_BASE64)) {
+            Write-Host "Using code-signing certificate from GitHub Secrets (MSIX_CERT_BASE64)."
+            [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:MSIX_CERT_BASE64))
+            $certObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+              $pfxPath,
+              $env:MSIX_CERT_PASSWORD,
+              [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+            )
+            $publisher = $certObj.Subject
+            $isSelfSigned = 'false'
+            $pfxPassword = $env:MSIX_CERT_PASSWORD
+          } else {
+            Write-Host "MSIX_CERT_BASE64 secret not set -> generating self-signed certificate for MSIX."
+            $publisher = 'CN=Lanpinggai'
+            $pfxPassword = [guid]::NewGuid().ToString('N')
+            $secPw = ConvertTo-SecureString -String $pfxPassword -Force -AsPlainText
+            $certObj = New-SelfSignedCertificate `
+              -Type Custom `
+              -Subject $publisher `
+              -KeyUsage DigitalSignature `
+              -FriendlyName 'Lan2FA Release Signing' `
+              -CertStoreLocation 'Cert:\CurrentUser\My' `
+              -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}') `
+              -NotAfter (Get-Date).AddYears(5)
+            Export-PfxCertificate -Cert $certObj -FilePath $pfxPath -Password $secPw | Out-Null
+            Export-Certificate -Cert $certObj -FilePath $cerPath | Out-Null
+            Remove-Item "Cert:\CurrentUser\My\$($certObj.Thumbprint)" -Force
+            $isSelfSigned = 'true'
+          }
+
+          Write-Host "::add-mask::$pfxPassword"
+          "pfx_path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pfx_password=$pfxPassword" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "publisher=$publisher" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "is_self_signed=$isSelfSigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cer_path=$cerPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Certificate Publisher: $publisher (SelfSigned=$isSelfSigned)"
+
+      # ========================================================================
+      # 3. Build Inno Setup Installer & Portable ZIP
+      # ========================================================================
+      - name: Build Inno Setup Installer (x64)
+        shell: pwsh
+        env:
+          PFX_PATH: ${{ steps.cert.outputs.pfx_path }}
+          PFX_PASSWORD: ${{ steps.cert.outputs.pfx_password }}
+          IS_SELF_SIGNED: ${{ steps.cert.outputs.is_self_signed }}
+          SDK_BIN: ${{ steps.env.outputs.sdk_bin }}
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            Write-Host "Inno Setup 6 not preinstalled -> installing via Chocolatey..."
+            choco install innosetup --no-progress -y
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+
+          # Fetch Simplified Chinese language file for Inno Setup if not bundled
+          $islTarget = Join-Path $PWD 'packaging\inno\ChineseSimplified.isl'
+          if (-not (Test-Path $islTarget)) {
+            try {
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl' -OutFile $islTarget -TimeoutSec 20
+              Write-Host "Downloaded ChineseSimplified.isl"
+            } catch {
+              Write-Warning "Could not download ChineseSimplified.isl, falling back to English installer UI."
+            }
+          }
+
+          $ver = '${{ steps.meta.outputs.version }}'
+          $msixVer = '${{ steps.meta.outputs.msix_version }}'
+          $outName = "Lan2FA-Setup-$ver-x64"
+          & $iscc `
+            "/DAppVersion=$ver" `
+            "/DVersionInfoVer=$msixVer" `
+            "/DOutputBaseName=$outName" `
+            "packaging\inno\Lan2FA.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          # Sign installer EXE when using a real code-signing certificate
+          $setupExe = Join-Path $PWD "dist\$outName.exe"
+          if ($env:IS_SELF_SIGNED -eq 'false') {
+            $signtool = Join-Path $env:SDK_BIN 'signtool.exe'
+            & $signtool sign /fd SHA256 /f $env:PFX_PATH /p $env:PFX_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $setupExe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for Inno Setup EXE" }
+          }
+
+          # Also create portable ZIP from the staged self-contained directory
+          $portableZip = Join-Path $PWD "dist\Lan2FA-Portable-$ver-x64.zip"
+          Compress-Archive -Path (Join-Path $PWD 'dist\unpackaged\*') -DestinationPath $portableZip -Force
+          Write-Host "Created: $setupExe"
+          Write-Host "Created: $portableZip"
+
+      # ========================================================================
+      # 4. Build & Sign Self-Contained MSIX Package (x64)
+      # ========================================================================
+      - name: Patch Package.appxmanifest Version & Publisher
+        shell: pwsh
+        run: |
+          $manifestPath = Join-Path $PWD 'Lan2FA\Package.appxmanifest'
+          [xml]$xml = Get-Content $manifestPath -Raw -Encoding UTF8
+          $xml.Package.Identity.Version = '${{ steps.meta.outputs.msix_version }}'
+          $xml.Package.Identity.Publisher = '${{ steps.cert.outputs.publisher }}'
+          $xml.Save($manifestPath)
+          Write-Host "Updated Package.appxmanifest -> Version=$($xml.Package.Identity.Version), Publisher=$($xml.Package.Identity.Publisher)"
+
+      - name: Build Self-Contained MSIX Package (x64)
+        shell: pwsh
+        run: |
+          $appxOutDir = Join-Path $PWD 'dist\msix-out\'
+          New-Item -ItemType Directory -Force -Path $appxOutDir | Out-Null
+
+          # Clean intermediate build state before switching WindowsPackageType None -> MSIX
+          msbuild Lan2FA\Lan2FA.vcxproj `
+            /t:Clean `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:WindowsPackageType=MSIX `
+            /p:AppxPackage=true `
+            /p:WindowsAppSDKSelfContained=true `
+            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /v:minimal
+
+          msbuild Lan2FA\Lan2FA.vcxproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:WindowsPackageType=MSIX `
+            /p:AppxPackage=true `
+            /p:WindowsAppSDKSelfContained=true `
+            /p:GenerateAppxPackageOnBuild=true `
+            /p:AppxBundle=Never `
+            /p:AppxPackageSigningEnabled=false `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:AppxPackageDir="$appxOutDir" `
+            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /m /v:minimal
+
+      - name: Sign & Collect MSIX Package
+        shell: pwsh
+        env:
+          PFX_PATH: ${{ steps.cert.outputs.pfx_path }}
+          PFX_PASSWORD: ${{ steps.cert.outputs.pfx_password }}
+          IS_SELF_SIGNED: ${{ steps.cert.outputs.is_self_signed }}
+          SDK_BIN: ${{ steps.env.outputs.sdk_bin }}
+        run: |
+          $ver = '${{ steps.meta.outputs.version }}'
+          $builtMsix = Get-ChildItem (Join-Path $PWD 'dist\msix-out') -Recurse -Filter '*.msix' | Select-Object -First 1
+          if (-not $builtMsix) {
+            $builtMsix = Get-ChildItem (Join-Path $PWD 'Lan2FA\AppPackages') -Recurse -Filter '*.msix' -EA SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $builtMsix) { throw 'MSIX package was not produced by MSBuild!' }
+
+          $finalMsix = Join-Path $PWD "dist\Lan2FA-$ver-x64.msix"
+          Copy-Item $builtMsix.FullName -Destination $finalMsix -Force
+
+          $signtool = Join-Path $env:SDK_BIN 'signtool.exe'
+          $signArgs = @('sign', '/fd', 'SHA256', '/f', $env:PFX_PATH, '/p', $env:PFX_PASSWORD)
+          if ($env:IS_SELF_SIGNED -eq 'false') {
+            $signArgs += @('/tr', 'http://timestamp.digicert.com', '/td', 'SHA256')
+          }
+          $signArgs += $finalMsix
+          & $signtool @signArgs
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed for MSIX package" }
+
+          Write-Host "Signed MSIX: $finalMsix ($((Get-Item $finalMsix).Length) bytes)"
+
+      # ========================================================================
+      # 5. Generate SHA256SUMS, Upload Artifacts & Publish GitHub Release
+      # ========================================================================
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $releaseFiles = Get-ChildItem (Join-Path $PWD 'dist') -File |
+            Where-Object { $_.Extension -in @('.exe', '.msix', '.zip', '.cer') } |
+            Sort-Object Name
+          $lines = foreach ($f in $releaseFiles) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $sumPath = Join-Path $PWD 'dist\SHA256SUMS.txt'
+          [System.IO.File]::WriteAllLines($sumPath, $lines, [System.Text.UTF8Encoding]::new($false))
+          Get-Content $sumPath
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lan2FA-${{ steps.meta.outputs.version }}-x64
+          path: |
+            dist/*.exe
+            dist/*.msix
+            dist/*.zip
+            dist/*.cer
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Lan2FA ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          body: |
+            ## 安装包说明（Windows 10 19041+ / Windows 11 x64，已内置 Windows App Runtime，开箱即用）
+
+            | 安装方式 | 文件名 | 说明 |
+            | --- | --- | --- |
+            | **Inno Setup 安装器（推荐）** | `Lan2FA-Setup-${{ steps.meta.outputs.version }}-x64.exe` | 一键安装与卸载，支持无管理员权限安装，升级自动保留本地加密库 |
+            | **MSIX 安装包** | `Lan2FA-${{ steps.meta.outputs.version }}-x64.msix` | 原生 Windows 11 MSIX 封装（若使用自签名证书，安装前需将附带的 `.cer` 证书导入「本地计算机 → 受信任的根证书颁发机构」） |
+            | **免安装便携版** | `Lan2FA-Portable-${{ steps.meta.outputs.version }}-x64.zip` | 解压后直接运行 `Lan2FA.exe` |
+
+            > 校验文件完整性请核对 `SHA256SUMS.txt`。
+          files: |
+            dist/*.exe
+            dist/*.msix
+            dist/*.zip
+            dist/*.cer
+            dist/SHA256SUMS.txt

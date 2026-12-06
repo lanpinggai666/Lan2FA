@@ -11,16 +11,17 @@
     <DefaultLanguage>zh-CN</DefaultLanguage>
     <MinimumVisualStudioVersion>16.0</MinimumVisualStudioVersion>
     <AppContainerApplication>false</AppContainerApplication>
-    <AppxPackage>false</AppxPackage>
-    <WindowsPackageType>None</WindowsPackageType>
-    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <AppxPackage Condition="'$(AppxPackage)'==''">false</AppxPackage>
+    <WindowsPackageType Condition="'$(WindowsPackageType)'==''">None</WindowsPackageType>
+    <WindowsAppSDKSelfContained Condition="'$(WindowsAppSDKSelfContained)'==''">false</WindowsAppSDKSelfContained>
     <ApplicationType>Windows Store</ApplicationType>
     <ApplicationTypeRevision>10.0</ApplicationTypeRevision>
-    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion Condition="'$(WindowsTargetPlatformVersion)'==''">10.0.26100.0</WindowsTargetPlatformVersion>
     <WindowsTargetPlatformMinVersion>10.0.19041.0</WindowsTargetPlatformMinVersion>
     <UseWinUI>true</UseWinUI>
-    <WinUISDKReferences>false</WinUISDKReferences>
+    <WinUISDKReferences Condition="'$(WinUISDKReferences)'==''">false</WinUISDKReferences>
     <EnableMsixTooling>true</EnableMsixTooling>
+    <AppxBundle>Never</AppxBundle>
     <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
     <ResolveNuGetPackages>false</ResolveNuGetPackages>
   </PropertyGroup>
@@ -120,6 +121,26 @@
   <ItemGroup>
     <Manifest Include="app.manifest" />
     <ResourceCompile Include="Lan2FA.rc" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(WindowsPackageType)'=='MSIX'">
+    <AppxManifest Include="Package.appxmanifest">
+      <SubType>Designer</SubType>
+    </AppxManifest>
+    <Image Include="Assets\Package\*.png">
+      <DeploymentContent>true</DeploymentContent>
+    </Image>
+    <None Include="Assets\logo.svg">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
+    <None Include="Assets\app.ico">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
+    <None Include="Assets\Providers\*.svg">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
+    <None Include="Assets\Providers\dark\*.svg">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />
