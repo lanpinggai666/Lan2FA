@@ -14,39 +14,38 @@
     </linearGradient>
   </defs>
 
-  <!-- Pure White Background -->
-  <rect width="512" height="512" rx="112" fill="#FFFFFF" />
+  <g transform="translate(256 256) scale(1.22) translate(-256 -262)">
+    <!-- Lower Part of Key (Shaft + Two Rounded Teeth) -->
+    <g fill="url(#bsodBlue)">
+      <rect x="232" y="274" width="48" height="162" rx="22" />
+      <rect x="266" y="336" width="68" height="34" rx="16" />
+      <rect x="266" y="388" width="52" height="32" rx="15" />
+    </g>
 
-  <!-- Lower Part of Key (Shaft + Two Rounded Teeth) -->
-  <g fill="url(#bsodBlue)">
-    <rect x="232" y="274" width="48" height="162" rx="22" />
-    <rect x="266" y="336" width="68" height="34" rx="16" />
-    <rect x="266" y="388" width="52" height="32" rx="15" />
+    <!-- BSOD Blue Cloud (Top) -->
+    <path
+      d="M 154 294
+         C 114 294 84 264 84 226
+         C 84 191 110 163 144 159
+         C 155 118 193 88 238 88
+         C 286 88 326 121 334 166
+         C 341 164 349 162 358 162
+         C 397 162 428 192 428 228
+         C 428 265 398 294 360 294
+         Z"
+      fill="url(#bsodBlue)" />
+
+    <!-- Subtle Fluent Gloss on Cloud -->
+    <path
+      d="M 154 294
+         C 114 294 84 264 84 226
+         C 84 191 110 163 144 159
+         C 155 118 193 88 238 88
+         C 286 88 326 121 334 166
+         C 341 164 349 162 358 162
+         C 397 162 428 192 428 228
+         C 428 265 398 294 360 294
+         Z"
+      fill="url(#cloudHighlight)" />
   </g>
-
-  <!-- BSOD Blue Cloud (Top) -->
-  <path
-    d="M 154 294
-       C 114 294 84 264 84 226
-       C 84 191 110 163 144 159
-       C 155 118 193 88 238 88
-       C 286 88 326 121 334 166
-       C 341 164 349 162 358 162
-       C 397 162 428 192 428 228
-       C 428 265 398 294 360 294
-       Z"
-    fill="url(#bsodBlue)" />
-
-  <!-- Subtle Fluent Gloss on Cloud -->
-  <path
-    d="M 154 294
-       C 114 294 84 264 84 226
-       C 84 191 110 163 144 159
-       C 155 118 193 88 238 88
-       C 286 88 326 121 334 166
-       C 341 164 349 162 358 162
-       C 397 162 428 192 428 228
-       C 428 265 398 294 360 294
-       Z"
-    fill="url(#cloudHighlight)" />
 </svg>
