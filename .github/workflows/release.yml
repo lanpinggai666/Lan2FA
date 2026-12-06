@@ -17,7 +17,7 @@ on:
       publish_release:
         description: 'Create/update GitHub Release (uncheck for dry-run artifact build only)'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
