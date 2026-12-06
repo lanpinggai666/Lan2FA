@@ -143,6 +143,7 @@ jobs:
                 Microsoft.WindowsAppRuntime.Bootstrap.dll `
             /NFL /NDL /NJH /NJS
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
 
           # Keep only zh-CN / zh-TW / zh-HK / en-US MUI resource folders + Assets + Microsoft.UI.Xaml
           $keepDirs = @('Assets', 'Microsoft.UI.Xaml', 'zh-CN', 'zh-TW', 'zh-HK', 'en-US')
@@ -246,6 +247,7 @@ jobs:
               Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl' -OutFile $islTarget -TimeoutSec 20
               Write-Host "Downloaded ChineseSimplified.isl"
             } catch {
+              Remove-Item $islTarget -Force -EA SilentlyContinue
               Write-Warning "Could not download ChineseSimplified.isl, falling back to English installer UI."
             }
           }
@@ -303,6 +305,7 @@ jobs:
             /p:WindowsAppSDKSelfContained=false `
             /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
             /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           msbuild Lan2FA\Lan2FA.vcxproj `
             /t:Build `
@@ -315,9 +318,10 @@ jobs:
             /p:AppxBundle=Never `
             /p:AppxPackageSigningEnabled=false `
             /p:UapAppxPackageBuildMode=SideloadOnly `
-            /p:AppxPackageDir="$appxOutDir" `
+            /p:AppxPackageDir=..\dist\msix-out\ `
             /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
             /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Sign & Collect MSIX Package
         shell: pwsh
