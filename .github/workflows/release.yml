@@ -181,7 +181,7 @@ jobs:
             $pfxPassword = $env:MSIX_CERT_PASSWORD
           } else {
             Write-Host "MSIX_CERT_BASE64 secret not set -> generating self-signed certificate for MSIX."
-            $publisher = 'CN=Lanpinggai'
+            $publisher = 'CN=554B4932-622C-4FAA-BEA7-67085BA890E8'
             $pfxPassword = [guid]::NewGuid().ToString('N')
             $secPw = ConvertTo-SecureString -String $pfxPassword -Force -AsPlainText
             $certObj = New-SelfSignedCertificate `
@@ -366,6 +366,22 @@ jobs:
             dist/SHA256SUMS.txt
           retention-days: 30
 
+      - name: Prepare Release Notes from release.md
+        if: steps.meta.outputs.publish == 'true'
+        id: notes
+        shell: pwsh
+        run: |
+          $src = Join-Path $PWD 'release.md'
+          $dst = Join-Path $env:RUNNER_TEMP 'release_notes.md'
+          if (Test-Path $src) {
+            $content = Get-Content $src -Raw -Encoding UTF8
+            $content = $content.Replace('{{VERSION}}', '${{ steps.meta.outputs.version }}').Replace('{{TAG}}', '${{ steps.meta.outputs.tag }}')
+            [System.IO.File]::WriteAllText($dst, $content, [System.Text.UTF8Encoding]::new($false))
+          } else {
+            [System.IO.File]::WriteAllText($dst, "Lan2FA ${{ steps.meta.outputs.tag }}", [System.Text.UTF8Encoding]::new($false))
+          }
+          "path=$dst" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Publish GitHub Release
         if: steps.meta.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
@@ -373,18 +389,9 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Lan2FA ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: false
           fail_on_unmatched_files: false
-          body: |
-            ## 安装包说明（Windows 10 19041+ / Windows 11 x64，已内置 Windows App Runtime，开箱即用）
-
-            | 安装方式 | 文件名 | 说明 |
-            | --- | --- | --- |
-            | **Inno Setup 安装器（推荐）** | `Lan2FA-Setup-${{ steps.meta.outputs.version }}-x64.exe` | 一键安装与卸载，支持无管理员权限安装，升级自动保留本地加密库 |
-            | **MSIX 安装包** | `Lan2FA-${{ steps.meta.outputs.version }}-x64.msix` | 原生 Windows 11 MSIX 封装（若使用自签名证书，安装前需将附带的 `.cer` 证书导入「本地计算机 → 受信任的根证书颁发机构」） |
-            | **免安装便携版** | `Lan2FA-Portable-${{ steps.meta.outputs.version }}-x64.zip` | 解压后直接运行 `Lan2FA.exe` |
-
-            > 校验文件完整性请核对 `SHA256SUMS.txt`。
+          body_path: ${{ steps.notes.outputs.path }}
           files: |
             dist/*.exe
             dist/*.msix

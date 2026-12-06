@@ -7,13 +7,13 @@
   IgnorableNamespaces="uap rescap">
 
   <Identity
-    Name="Lanpinggai.Lan2FA"
-    Publisher="CN=Lanpinggai"
+    Name="B4E924DF.Lan2FA"
+    Publisher="CN=554B4932-622C-4FAA-BEA7-67085BA890E8"
     Version="1.0.0.0" />
 
   <Properties>
     <DisplayName>Lan2FA</DisplayName>
-    <PublisherDisplayName>Lanpinggai</PublisherDisplayName>
+    <PublisherDisplayName>蓝屏钙，好喝的钙</PublisherDisplayName>
     <Logo>Assets\Package\StoreLogo.png</Logo>
   </Properties>
 
