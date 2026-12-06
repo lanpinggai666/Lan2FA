@@ -8,7 +8,7 @@
     <ProjectName>Lan2FA</ProjectName>
     <RootNamespace>Lan2FA</RootNamespace>
     <TargetName>$(RootNamespace)</TargetName>
-    <DefaultLanguage>zh-CN</DefaultLanguage>
+    <DefaultLanguage>zh-cn</DefaultLanguage>
     <MinimumVisualStudioVersion>16.0</MinimumVisualStudioVersion>
     <AppContainerApplication>false</AppContainerApplication>
     <AppxPackage Condition="'$(AppxPackage)'==''">false</AppxPackage>
