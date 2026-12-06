@@ -1,27 +1,27 @@
-<p align="center">
+<div align="center">
   <img src="Lan2FA/Assets/logo.svg" width="96" height="96" alt="Lan2FA Logo" />
-</p>
 
-<h1 align="center">Lan2FA</h1>
 
-<p align="center">
+#Lan2FA
+
+
   一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Web三端同步，支持自部署同步服务。
-</p>
+  
 [![最新版本](https://img.shields.io/github/v/release/lanpinggai/Lan2FA?include_prereleases&sort=semver&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=2f80ed)](https://github.com/lanpinggai666/Lan2FA/releases)
 [![下载量](https://img.shields.io/github/downloads/lanpinggai666/Lan2FA/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&color=2ea44f)](https://github.com/lanpinggai666/Lan2FA/releases)
 [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2010%20%2F%2011%20(x64%20%C2%B7%20ARM64)-0078D4)](#-系统要求)
 [![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-A42E2B?logo=gnu&logoColor=white](LICENSE)
 
-<a href="https://trendshift.io/repositories/310031?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-310031" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/310031/daily" alt="Ray-lea/Argus | Trendshift" width="250" height="55"/></a>
-<a href="https://trendshift.io/repositories/310031?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-310031" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/310031/daily?language=Rust" alt="Ray-lea/Argus | Trendshift Rust" width="250" height="55"/></a>
+
 
 [特性](#-特性/Features) · [构建与运行](#-构建与运行) · [注意事项](#-注意事项) · [交流与反馈](#-交流与反馈)
+</div>
 
 ---
 
 ## 相关项目
-[Lan2FA_Web](https://github.com/lanpinggai666/Lan2FA_Web)
-[Lan2FA_Android](https://github.com/lanpinggai666/Lan2FA_Android)
+- [Lan2FA_Web](https://github.com/lanpinggai666/Lan2FA_Web)
+- [Lan2FA_Android](https://github.com/lanpinggai666/Lan2FA_Android)
 ---
 
 ## 特性/Features
