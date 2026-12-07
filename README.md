@@ -15,6 +15,10 @@
 
 
 [特性](#-特性/Features) · [构建与运行](#-构建与运行) · [注意事项](#-注意事项) · [交流与反馈](#-交流与反馈)
+
+<a href="https://get.microsoft.com/installer/download/9N9XC01Q37HX?referrer=appbadge" target="_self" >
+	<img src="https://get.microsoft.com/images/zh-cn%20light.svg" width="200"/>
+</a>
 </div>
 
 ---
