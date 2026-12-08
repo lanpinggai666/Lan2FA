@@ -1,4 +1,5 @@
 #include "SyncService.h"
+#include "JsonMini.h"
 #include "OtpUriParser.h"
 #include "SecurityService.h"
 #include "SyncConfig.h"
@@ -83,164 +84,65 @@ namespace Lan2FA::Core
             return out;
         }
 
-        std::string EscapeJson(std::string_view s)
+        void WipeString(std::string& s)
         {
-            std::string out;
-            out.reserve(s.size() + 8);
-            out.push_back('"');
-            for (unsigned char c : s)
+            if (!s.empty())
             {
-                switch (c)
-                {
-                case '"': out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b"; break;
-                case '\f': out += "\\f"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (c < 0x20u)
-                    {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                        out += buf;
-                    }
-                    else
-                    {
-                        out.push_back(static_cast<char>(c));
-                    }
-                    break;
-                }
+                SecureZeroMemory(s.data(), s.size());
+                s.clear();
             }
-            out.push_back('"');
-            return out;
         }
 
-        // Minimal lightweight JSON field extractor for flat/nested API responses
-        // (avoids duplicating full AST while safely unescaping JSON strings, numbers & bools).
+        void WipeWString(std::wstring& s)
+        {
+            if (!s.empty())
+            {
+                SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+                s.clear();
+            }
+        }
+
+        bool IsSafeHeaderValue(std::string_view sv)
+        {
+            for (unsigned char c : sv)
+            {
+                if (c < 0x20u || c == 0x7Fu)
+                    return false;
+            }
+            return true;
+        }
+
+        std::string EscapeJson(std::string_view s)
+        {
+            return JsonMini::EscapeString(s);
+        }
+
+        // Standards-compliant recursive-descent JSON reader (replaces naive substring search)
         struct ApiJsonReader
         {
-            std::string_view src;
+            std::optional<JsonMini::Value> root;
 
-            static int HexNibble(char c)
+            explicit ApiJsonReader(std::string_view src)
+                : root(JsonMini::Parse(src))
             {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-                return -1;
-            }
-
-            size_t FindKeyValueStart(std::string_view key) const
-            {
-                std::string needle = "\"" + std::string(key) + "\"";
-                size_t pos = 0;
-                while (pos < src.size())
-                {
-                    size_t hit = src.find(needle, pos);
-                    if (hit == std::string_view::npos) return std::string_view::npos;
-                    size_t p = hit + needle.size();
-                    while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
-                    if (p < src.size() && src[p] == ':')
-                    {
-                        ++p;
-                        while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
-                        return p;
-                    }
-                    pos = hit + 1;
-                }
-                return std::string_view::npos;
             }
 
             std::string GetString(std::string_view key, const std::string& def = {}) const
             {
-                size_t p = FindKeyValueStart(key);
-                if (p == std::string_view::npos || p >= src.size() || src[p] != '"') return def;
-                ++p;
-                std::string out;
-                while (p < src.size())
-                {
-                    char c = src[p++];
-                    if (c == '"') return out;
-                    if (c == '\\' && p < src.size())
-                    {
-                        char e = src[p++];
-                        switch (e)
-                        {
-                        case '"': out.push_back('"'); break;
-                        case '\\': out.push_back('\\'); break;
-                        case '/': out.push_back('/'); break;
-                        case 'b': out.push_back('\b'); break;
-                        case 'f': out.push_back('\f'); break;
-                        case 'n': out.push_back('\n'); break;
-                        case 'r': out.push_back('\r'); break;
-                        case 't': out.push_back('\t'); break;
-                        case 'u':
-                            if (p + 4 <= src.size())
-                            {
-                                uint32_t cp = 0;
-                                bool ok = true;
-                                for (int i = 0; i < 4; ++i)
-                                {
-                                    int h = HexNibble(src[p + i]);
-                                    if (h < 0) { ok = false; break; }
-                                    cp = (cp << 4) | static_cast<uint32_t>(h);
-                                }
-                                p += 4;
-                                if (ok)
-                                {
-                                    if (cp <= 0x7Fu) out.push_back(static_cast<char>(cp));
-                                    else if (cp <= 0x7FFu)
-                                    {
-                                        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                                    }
-                                    else
-                                    {
-                                        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                                    }
-                                }
-                            }
-                            break;
-                        default: out.push_back(e); break;
-                        }
-                    }
-                    else
-                    {
-                        out.push_back(c);
-                    }
-                }
-                return def;
+                if (!root || !root->IsObject()) return def;
+                return root->GetString(std::string(key), def);
             }
 
             int64_t GetInt(std::string_view key, int64_t def = 0) const
             {
-                size_t p = FindKeyValueStart(key);
-                if (p == std::string_view::npos || p >= src.size()) return def;
-                if (src[p] == '"')
-                {
-                    std::string s = GetString(key);
-                    try { return std::stoll(s); } catch (...) { return def; }
-                }
-                size_t start = p;
-                if (src[p] == '-') ++p;
-                while (p < src.size() && std::isdigit(static_cast<unsigned char>(src[p]))) ++p;
-                if (p == start) return def;
-                try { return std::stoll(std::string(src.substr(start, p - start))); }
-                catch (...) { return def; }
+                if (!root || !root->IsObject()) return def;
+                return root->GetInt(std::string(key), def);
             }
 
             bool GetBool(std::string_view key, bool def = false) const
             {
-                size_t p = FindKeyValueStart(key);
-                if (p == std::string_view::npos || p >= src.size()) return def;
-                if (src.substr(p, 4) == "true") return true;
-                if (src.substr(p, 5) == "false") return false;
-                if (src[p] == '1') return true;
-                if (src[p] == '0') return false;
-                return def;
+                if (!root || !root->IsObject()) return def;
+                return root->GetBool(std::string(key), def);
             }
         };
 
@@ -307,6 +209,14 @@ namespace Lan2FA::Core
                 WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12Only, sizeof(tls12Only));
             }
 
+            if (!IsSafeHeaderValue(authHeaderName) ||
+                !IsSafeHeaderValue(authHeaderValue) ||
+                !IsSafeHeaderValue(deviceId))
+            {
+                res.error = "请求头包含非法控制字符，已拒绝发送";
+                return res;
+            }
+
             HINTERNET hConnect = WinHttpConnect(hSession, uc.lpszHostName, uc.nPort, 0);
             if (hConnect)
             {
@@ -322,6 +232,11 @@ namespace Lan2FA::Core
                     flags);
                 if (hRequest)
                 {
+                    // Security: NEVER follow HTTP redirects automatically on authenticated sync API calls
+                    // (prevents cross-origin Authorization/X-API-Key leakage and localhost HTTP->remote HTTP bypass)
+                    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
                     std::wstring headers = L"Accept: application/json\r\n";
                     if (!jsonBody.empty())
                         headers += L"Content-Type: application/json; charset=utf-8\r\n";
@@ -331,6 +246,7 @@ namespace Lan2FA::Core
                         headers += L"X-Device-Id: " + Utf8ToWide(deviceId) + L"\r\n";
 
                     WinHttpAddRequestHeaders(hRequest, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_ADDREQ_FLAG_ADD);
+                    WipeWString(headers);
 
                     BOOL sent = WinHttpSendRequest(
                         hRequest,
@@ -407,17 +323,28 @@ namespace Lan2FA::Core
                  << "\"device_id\":" << EscapeJson(deviceId)
                  << "}";
 
-            auto resp = SendHttpJson("POST", url, body.str(), {}, {}, deviceId);
+            std::string bodyStr = body.str();
+            auto resp = SendHttpJson("POST", url, bodyStr, {}, {}, deviceId);
+            WipeString(bodyStr);
             if (!resp.transportOk || resp.statusCode < 200 || resp.statusCode >= 300)
+            {
+                WipeString(resp.body);
                 return false;
+            }
 
             ApiJsonReader jr{ resp.body };
+            WipeString(resp.body);
             std::string newAccess = jr.GetString("access_token");
             if (newAccess.empty()) return false;
 
+            WipeString(inOutCred.accessToken);
             inOutCred.accessToken = std::move(newAccess);
             std::string newRefresh = jr.GetString("refresh_token");
-            if (!newRefresh.empty()) inOutCred.refreshToken = std::move(newRefresh);
+            if (!newRefresh.empty())
+            {
+                WipeString(inOutCred.refreshToken);
+                inOutCred.refreshToken = std::move(newRefresh);
+            }
             int64_t expiresIn = jr.GetInt("expires_in", 3600);
             inOutCred.tokenExpiresAt = GetCurrentUnixTimeSeconds() + std::max<int64_t>(60, expiresIn);
             return true;
@@ -451,6 +378,7 @@ namespace Lan2FA::Core
 
             auto [hName, hVal] = makeAuth();
             auto resp = SendHttpJson(method, fullUrl, jsonBody, hName, hVal, deviceId);
+            WipeString(hVal);
 
             if (resp.transportOk && resp.statusCode == 401 &&
                 authMode == SyncAuthMode::WebOAuth && !inOutCred.refreshToken.empty())
@@ -458,8 +386,10 @@ namespace Lan2FA::Core
                 if (TryRefreshOAuthToken(serverBaseUrl, clientId, deviceId, inOutCred))
                 {
                     outCredUpdated = true;
+                    WipeString(resp.body);
                     auto [hName2, hVal2] = makeAuth();
                     resp = SendHttpJson(method, fullUrl, jsonBody, hName2, hVal2, deviceId);
+                    WipeString(hVal2);
                 }
             }
             return resp;
@@ -511,6 +441,17 @@ namespace Lan2FA::Core
         }
     }
 
+    SyncAccountInfo::~SyncAccountInfo()
+    {
+        WipeString(vaultKey);
+    }
+
+    SyncVaultOptions::~SyncVaultOptions()
+    {
+        WipeString(overrideDecryptSecret);
+        WipeString(overrideEncryptSecret);
+    }
+
     bool SyncService::NormalizeAndValidateServerUrl(std::string_view rawUrl, std::string& outNormalized, std::string& outError)
     {
         outNormalized.clear();
@@ -520,6 +461,16 @@ namespace Lan2FA::Core
         {
             outError = "请输入自部署服务器地址";
             return false;
+        }
+
+        // Reject whitespace, control characters, query strings, fragments, and userinfo
+        for (unsigned char c : trimmed)
+        {
+            if (c <= 0x20u || c == 0x7Fu || c == '?' || c == '#' || c == '@' || c == '"' || c == '\'' || c == '<' || c == '>')
+            {
+                outError = "服务器 URL 包含不允许的字符或查询参数";
+                return false;
+            }
         }
 
         // Default to https:// if user omitted scheme
@@ -535,14 +486,29 @@ namespace Lan2FA::Core
         uc.dwStructSize = sizeof(uc);
         wchar_t hostBuf[256]{};
         wchar_t pathBuf[1024]{};
+        wchar_t userBuf[64]{};
+        wchar_t passBuf[64]{};
+        wchar_t extraBuf[64]{};
         uc.lpszHostName = hostBuf;
         uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
         uc.lpszUrlPath = pathBuf;
         uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+        uc.lpszUserName = userBuf;
+        uc.dwUserNameLength = static_cast<DWORD>(std::size(userBuf));
+        uc.lpszPassword = passBuf;
+        uc.dwPasswordLength = static_cast<DWORD>(std::size(passBuf));
+        uc.lpszExtraInfo = extraBuf;
+        uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
 
         if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) || uc.dwHostNameLength == 0)
         {
             outError = "服务器 URL 格式无效";
+            return false;
+        }
+
+        if (uc.dwUserNameLength > 0 || uc.dwPasswordLength > 0 || uc.dwExtraInfoLength > 0)
+        {
+            outError = "服务器 URL 不允许包含凭据或查询参数";
             return false;
         }
 
@@ -554,7 +520,21 @@ namespace Lan2FA::Core
             return false;
         }
 
-        outNormalized = trimmed;
+        // Canonical reconstruction from parsed URL components
+        std::string host = WideToUtf8(std::wstring_view(uc.lpszHostName, uc.dwHostNameLength));
+        std::string path = WideToUtf8(std::wstring_view(uc.lpszUrlPath, uc.dwUrlPathLength));
+        while (!path.empty() && path.back() == '/')
+            path.pop_back();
+
+        std::string canonical = isHttps ? "https://" : "http://";
+        canonical += host;
+        bool defaultPort = (isHttps && uc.nPort == INTERNET_DEFAULT_HTTPS_PORT) ||
+                           (!isHttps && uc.nPort == INTERNET_DEFAULT_HTTP_PORT);
+        if (!defaultPort && uc.nPort != 0)
+            canonical += ":" + std::to_string(uc.nPort);
+        canonical += path;
+
+        outNormalized = std::move(canonical);
         return true;
     }
 
@@ -598,10 +578,16 @@ namespace Lan2FA::Core
 
     std::string SyncService::GenerateRandomBase64Url(size_t numRandomBytes)
     {
+        if (numRandomBytes == 0) return {};
         std::vector<uint8_t> buf(numRandomBytes, 0);
-        BCryptGenRandom(nullptr, buf.data(), static_cast<ULONG>(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        NTSTATUS st = BCryptGenRandom(nullptr, buf.data(), static_cast<ULONG>(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if (st < 0)
+        {
+            SecureZeroMemory(buf.data(), buf.size());
+            return {};
+        }
         std::string out = Base64UrlEncode(buf.data(), buf.size());
-        if (!buf.empty()) SecureZeroMemory(buf.data(), buf.size());
+        SecureZeroMemory(buf.data(), buf.size());
         return out;
     }
 
@@ -733,17 +719,57 @@ namespace Lan2FA::Core
             return a.id < b.id;
         });
 
-        auto fingerprint = [](const std::vector<OtpAccount>& accs, const std::vector<DeletedAccountTombstone>& tms) {
-            std::vector<OtpAccount> sAccs = accs;
-            std::sort(sAccs.begin(), sAccs.end(), [](const OtpAccount& a, const OtpAccount& b) { return a.id < b.id; });
-            std::vector<DeletedAccountTombstone> sTms = tms;
-            std::sort(sTms.begin(), sTms.end(), [](const DeletedAccountTombstone& a, const DeletedAccountTombstone& b) { return a.id < b.id; });
-            return OtpUriParser::ExportVaultBundleToJson(sAccs, sTms, SyncLockMode::None);
+        auto accountsEqual = [](const OtpAccount& a, const OtpAccount& b) -> bool {
+            int64_t aUpd = a.updatedAt > 0 ? a.updatedAt : a.createdAt;
+            int64_t bUpd = b.updatedAt > 0 ? b.updatedAt : b.createdAt;
+            return a.id == b.id &&
+                   a.issuer == b.issuer &&
+                   a.name == b.name &&
+                   a.secretBase32 == b.secretBase32 &&
+                   a.type == b.type &&
+                   a.algorithm == b.algorithm &&
+                   a.digits == b.digits &&
+                   a.period == b.period &&
+                   a.counter == b.counter &&
+                   a.isSteam == b.isSteam &&
+                   a.isFavorite == b.isFavorite &&
+                   a.group == b.group &&
+                   a.colorHex == b.colorHex &&
+                   a.iconType == b.iconType &&
+                   a.iconValue == b.iconValue &&
+                   a.iconSourceUrl == b.iconSourceUrl &&
+                   a.createdAt == b.createdAt &&
+                   aUpd == bUpd;
         };
 
-        std::string mergedFp = fingerprint(outMergedAccounts, outMergedTombstones);
-        outLocalChanged = (mergedFp != fingerprint(localAccounts, localTombstones));
-        outRemoteDiffers = (mergedFp != fingerprint(remoteAccounts, remoteTombstones));
+        auto vaultDiffers = [&](const std::vector<OtpAccount>& rawAccs, const std::vector<DeletedAccountTombstone>& rawTms) -> bool {
+            if (rawAccs.size() != outMergedAccounts.size() || rawTms.size() != outMergedTombstones.size())
+                return true;
+
+            std::vector<const OtpAccount*> sortedAccs;
+            sortedAccs.reserve(rawAccs.size());
+            for (const auto& a : rawAccs) sortedAccs.push_back(&a);
+            std::sort(sortedAccs.begin(), sortedAccs.end(), [](const OtpAccount* a, const OtpAccount* b) { return a->id < b->id; });
+            for (size_t i = 0; i < sortedAccs.size(); ++i)
+            {
+                if (!accountsEqual(*sortedAccs[i], outMergedAccounts[i]))
+                    return true;
+            }
+
+            std::vector<const DeletedAccountTombstone*> sortedTms;
+            sortedTms.reserve(rawTms.size());
+            for (const auto& t : rawTms) sortedTms.push_back(&t);
+            std::sort(sortedTms.begin(), sortedTms.end(), [](const DeletedAccountTombstone* a, const DeletedAccountTombstone* b) { return a->id < b->id; });
+            for (size_t i = 0; i < sortedTms.size(); ++i)
+            {
+                if (sortedTms[i]->id != outMergedTombstones[i].id || sortedTms[i]->deletedAt != outMergedTombstones[i].deletedAt)
+                    return true;
+            }
+            return false;
+        };
+
+        outLocalChanged = vaultDiffers(localAccounts, localTombstones);
+        outRemoteDiffers = vaultDiffers(remoteAccounts, remoteTombstones);
     }
 
     OAuthLoginResult SyncService::RunWebOAuthLogin(
@@ -780,6 +806,10 @@ namespace Lan2FA::Core
             return res;
         }
 
+        // Prevent local port hijacking on Windows
+        BOOL exclusiveAddr = TRUE;
+        setsockopt(listenSock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusiveAddr), sizeof(exclusiveAddr));
+
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Strictly 127.0.0.1 only
@@ -803,6 +833,16 @@ namespace Lan2FA::Core
         std::string codeVerifier = GenerateRandomBase64Url(32);
         std::string codeChallenge = ComputePkceChallengeS256(codeVerifier);
         std::string state = GenerateRandomBase64Url(16);
+        if (codeVerifier.empty() || codeChallenge.empty() || state.empty())
+        {
+            WipeString(codeVerifier);
+            WipeString(state);
+            closesocket(listenSock);
+            WSACleanup();
+            res.status = SyncStatus::NetworkError;
+            res.errorMessage = "无法生成安全随机参数";
+            return res;
+        }
         std::string redirectUri = "http://127.0.0.1:" + std::to_string(port) + "/callback";
         std::string cid = clientId.empty() ? std::string(SyncConfig::kDefaultSelfHostedClientId) : std::string(clientId);
 
@@ -825,6 +865,8 @@ namespace Lan2FA::Core
         std::string authCode;
         std::string oauthError;
         bool receivedCallback = false;
+        const std::string expectedHost1 = "127.0.0.1:" + std::to_string(port);
+        const std::string expectedHost2 = "localhost:" + std::to_string(port);
 
         while (std::chrono::steady_clock::now() < deadline)
         {
@@ -832,7 +874,8 @@ namespace Lan2FA::Core
             {
                 closesocket(listenSock);
                 WSACleanup();
-                SecureZeroMemory(codeVerifier.data(), codeVerifier.size());
+                WipeString(codeVerifier);
+                WipeString(state);
                 res.status = SyncStatus::Cancelled;
                 res.errorMessage = "已取消网页登录";
                 return res;
@@ -851,20 +894,57 @@ namespace Lan2FA::Core
             DWORD rcvTimeout = 3000;
             setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
 
-            std::string reqBuf(4096, '\0');
-            int n = recv(clientSock, reqBuf.data(), static_cast<int>(reqBuf.size()) - 1, 0);
-            if (n > 0)
+            std::string reqBuf(8192, '\0');
+            int totalRead = 0;
+            while (totalRead < static_cast<int>(reqBuf.size()) - 1)
             {
-                reqBuf.resize(static_cast<size_t>(n));
-                // Parse first line: GET /callback?code=...&state=... HTTP/1.1
-                size_t sp1 = reqBuf.find(' ');
-                size_t sp2 = (sp1 != std::string::npos) ? reqBuf.find(' ', sp1 + 1) : std::string::npos;
-                if (sp1 != std::string::npos && sp2 != std::string::npos)
+                int n = recv(clientSock, reqBuf.data() + totalRead, static_cast<int>(reqBuf.size()) - 1 - totalRead, 0);
+                if (n <= 0) break;
+                totalRead += n;
+                if (std::string_view(reqBuf.data(), static_cast<size_t>(totalRead)).find("\r\n\r\n") != std::string_view::npos)
+                    break;
+            }
+
+            if (totalRead > 0)
+            {
+                reqBuf.resize(static_cast<size_t>(totalRead));
+                size_t lineEnd = reqBuf.find("\r\n");
+                std::string_view firstLine = (lineEnd != std::string::npos) ? std::string_view(reqBuf).substr(0, lineEnd) : std::string_view(reqBuf);
+
+                // Strictly require GET method and loopback Host header (if sent)
+                bool hostOk = true;
+                size_t posHdr = (lineEnd != std::string::npos) ? lineEnd + 2 : reqBuf.size();
+                while (posHdr < reqBuf.size())
                 {
-                    std::string target = reqBuf.substr(sp1 + 1, sp2 - sp1 - 1);
-                    if (target.rfind("/callback", 0) == 0)
+                    size_t next = reqBuf.find("\r\n", posHdr);
+                    std::string_view hline = (next == std::string::npos)
+                        ? std::string_view(reqBuf).substr(posHdr)
+                        : std::string_view(reqBuf).substr(posHdr, next - posHdr);
+                    if (hline.empty()) break;
+                    size_t colon = hline.find(':');
+                    if (colon != std::string_view::npos && ToLowerStr(TrimStr(hline.substr(0, colon))) == "host")
                     {
-                        receivedCallback = true;
+                        std::string hval = ToLowerStr(TrimStr(hline.substr(colon + 1)));
+                        hostOk = (hval == expectedHost1 || hval == expectedHost2);
+                        break;
+                    }
+                    if (next == std::string::npos) break;
+                    posHdr = next + 2;
+                }
+
+                size_t sp1 = firstLine.find(' ');
+                size_t sp2 = (sp1 != std::string_view::npos) ? firstLine.find(' ', sp1 + 1) : std::string_view::npos;
+                if (!hostOk || sp1 == std::string_view::npos || sp2 == std::string_view::npos || firstLine.substr(0, sp1) != "GET")
+                {
+                    const char* bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    send(clientSock, bad, static_cast<int>(std::strlen(bad)), 0);
+                }
+                else
+                {
+                    std::string target(firstLine.substr(sp1 + 1, sp2 - sp1 - 1));
+                    bool isCallbackPath = (target == "/callback" || target.rfind("/callback?", 0) == 0);
+                    if (isCallbackPath)
+                    {
                         size_t qPos = target.find('?');
                         std::string query = (qPos != std::string::npos) ? target.substr(qPos + 1) : "";
                         std::map<std::string, std::string> qp;
@@ -886,21 +966,25 @@ namespace Lan2FA::Core
                         std::string gotState = qp["state"];
                         if (!ConstantTimeEqual(gotState, state))
                         {
-                            oauthError = "OAuth 状态校验失败（CSRF 防护）";
-                            SendLoopbackHtml(clientSock, false, "授权校验失败", "安全状态码不匹配，请回到 Lan2FA 重试。");
+                            // Reject CSRF / rogue probe cleanly WITHOUT aborting the user's in-progress login!
+                            const char* forb = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            send(clientSock, forb, static_cast<int>(std::strlen(forb)), 0);
                         }
                         else if (!qp["error"].empty())
                         {
+                            receivedCallback = true;
                             oauthError = qp["error_description"].empty() ? qp["error"] : qp["error_description"];
                             SendLoopbackHtml(clientSock, false, "授权未完成", "您已取消或拒绝授权，可关闭此页面。");
                         }
                         else if (!qp["code"].empty())
                         {
+                            receivedCallback = true;
                             authCode = qp["code"];
                             SendLoopbackHtml(clientSock, true, "登录授权成功", "正在安全返回 Lan2FA，您现在可以关闭此浏览器标签页。");
                         }
                         else
                         {
+                            receivedCallback = true;
                             oauthError = "未收到授权码";
                             SendLoopbackHtml(clientSock, false, "授权失败", "回调参数缺少授权码，请重试。");
                         }
@@ -913,16 +997,18 @@ namespace Lan2FA::Core
                     }
                 }
             }
+            WipeString(reqBuf);
             closesocket(clientSock);
             if (receivedCallback) break;
         }
 
+        WipeString(state);
         closesocket(listenSock);
         WSACleanup();
 
         if (!receivedCallback)
         {
-            SecureZeroMemory(codeVerifier.data(), codeVerifier.size());
+            WipeString(codeVerifier);
             res.status = SyncStatus::Cancelled;
             res.errorMessage = "等待网页登录超时，请重试";
             return res;
@@ -930,7 +1016,7 @@ namespace Lan2FA::Core
 
         if (authCode.empty())
         {
-            SecureZeroMemory(codeVerifier.data(), codeVerifier.size());
+            WipeString(codeVerifier);
             res.status = SyncStatus::AuthFailed;
             res.errorMessage = oauthError.empty() ? "网页授权失败" : oauthError;
             return res;
@@ -948,18 +1034,22 @@ namespace Lan2FA::Core
              << "\"device_id\":" << EscapeJson(deviceId)
              << "}";
 
-        SecureZeroMemory(codeVerifier.data(), codeVerifier.size());
-        SecureZeroMemory(authCode.data(), authCode.size());
+        WipeString(codeVerifier);
+        WipeString(authCode);
 
-        auto resp = SendHttpJson("POST", tokenUrl, body.str(), {}, {}, deviceId);
+        std::string tokenReqBody = body.str();
+        auto resp = SendHttpJson("POST", tokenUrl, tokenReqBody, {}, {}, deviceId);
+        WipeString(tokenReqBody);
         if (!resp.transportOk)
         {
+            WipeString(resp.body);
             res.status = SyncStatus::NetworkError;
             res.errorMessage = resp.error;
             return res;
         }
 
         ApiJsonReader jr{ resp.body };
+        WipeString(resp.body);
         if (resp.statusCode < 200 || resp.statusCode >= 300)
         {
             res.status = (resp.statusCode == 401 || resp.statusCode == 403) ? SyncStatus::AuthFailed : SyncStatus::ServerError;
@@ -1046,6 +1136,7 @@ namespace Lan2FA::Core
 
         info.httpStatus = resp.statusCode;
         ApiJsonReader jr{ resp.body };
+        WipeString(resp.body);
         if (resp.statusCode == 401 || resp.statusCode == 403)
         {
             info.status = SyncStatus::AuthFailed;
@@ -1127,15 +1218,34 @@ namespace Lan2FA::Core
             if (getResp.statusCode == 200 || getResp.statusCode == 404)
             {
                 ApiJsonReader jr{ getResp.body };
+                WipeString(getResp.body);
                 remoteRevision = std::max<int64_t>(0, jr.GetInt("revision", 0));
                 bool lockReq = jr.GetBool("lock_required", false);
                 remoteLockMode = StringToSyncLockMode(jr.GetString("lock_mode"), lockReq);
                 otherDevicesLockMode = StringToSyncLockMode(jr.GetString("other_devices_lock_mode"), false);
-                std::string remoteVaultKey = jr.GetString("vault_key");
-                if (!remoteVaultKey.empty() && remoteVaultKey != inOutCred.vaultKey)
+
+                // Security: block unexpected server-side downgrade below client-pinned knownRemoteLockMode
+                if (!options.allowDowngrade &&
+                    options.knownRemoteLockMode != SyncLockMode::None &&
+                    static_cast<int>(remoteLockMode) < static_cast<int>(options.knownRemoteLockMode))
                 {
+                    res.status = SyncStatus::SecurityDowngradeBlocked;
+                    res.remoteLockMode = remoteLockMode;
+                    res.otherDevicesLockMode = otherDevicesLockMode;
+                    res.errorMessage = "检测到云端加密等级异常降级（可能存在服务端策略篡改），已阻止同步以保护本地密钥";
+                    return res;
+                }
+
+                std::string remoteVaultKey = jr.GetString("vault_key");
+                if (remoteVaultKey.size() >= 32 && remoteVaultKey != inOutCred.vaultKey)
+                {
+                    WipeString(inOutCred.vaultKey);
                     inOutCred.vaultKey = std::move(remoteVaultKey);
                     outCredUpdated = true;
+                }
+                else
+                {
+                    WipeString(remoteVaultKey);
                 }
 
                 if (getResp.statusCode == 200)
@@ -1176,10 +1286,10 @@ namespace Lan2FA::Core
                                 if (info.status == SyncStatus::Ok && !info.vaultKey.empty())
                                     inOutCred.vaultKey = info.vaultKey;
                             }
-                            if (inOutCred.vaultKey.empty())
+                            if (inOutCred.vaultKey.size() < 32)
                             {
                                 res.status = SyncStatus::ServerError;
-                                res.errorMessage = "服务端未提供免密加密密钥 (vault_key)";
+                                res.errorMessage = "服务端未提供有效的免密加密密钥 (vault_key)";
                                 return res;
                             }
                             decryptKey = inOutCred.vaultKey;
@@ -1226,7 +1336,7 @@ namespace Lan2FA::Core
                         }
 
                         SyncLockMode bundleLockMode = SyncLockMode::None;
-                        bool parsed = OtpUriParser::ParseVaultBundleJson(decryptedJson, remoteAccounts, remoteTombstones, bundleLockMode);
+                        bool parsed = OtpUriParser::ParseVaultBundleJson(decryptedJson, remoteAccounts, remoteTombstones, bundleLockMode, /*allowLocalIconCache=*/false);
                         if (!decryptedJson.empty()) SecureZeroMemory(decryptedJson.data(), decryptedJson.size());
                         if (!parsed)
                         {
@@ -1247,11 +1357,14 @@ namespace Lan2FA::Core
                 return res;
             }
 
-            // 2. Compute effective lock mode across this device and remote/other devices
+            // 2. Compute effective lock mode across this device, pinned local history, and remote/other devices
             SyncLockMode deviceFloor = MaxSyncLockMode(options.localDeviceLockMode, otherDevicesLockMode);
-            SyncLockMode effectiveLockMode = options.allowDowngrade
+            SyncLockMode pinnedFloor = options.allowDowngrade
                 ? deviceFloor
-                : MaxSyncLockMode(deviceFloor, remoteLockMode);
+                : MaxSyncLockMode(deviceFloor, options.knownRemoteLockMode);
+            SyncLockMode effectiveLockMode = options.allowDowngrade
+                ? pinnedFloor
+                : MaxSyncLockMode(pinnedFloor, remoteLockMode);
 
             res.remoteLockMode = effectiveLockMode;
             res.otherDevicesLockMode = otherDevicesLockMode;
@@ -1287,10 +1400,10 @@ namespace Lan2FA::Core
                         if (info.status == SyncStatus::Ok && !info.vaultKey.empty())
                             inOutCred.vaultKey = info.vaultKey;
                     }
-                    if (inOutCred.vaultKey.empty())
+                    if (inOutCred.vaultKey.size() < 32)
                     {
                         res.status = SyncStatus::ServerError;
-                        res.errorMessage = "服务端未提供免密加密密钥 (vault_key)";
+                        res.errorMessage = "服务端未提供有效的免密加密密钥 (vault_key)";
                         return res;
                     }
                     encryptKey = inOutCred.vaultKey;
@@ -1345,7 +1458,7 @@ namespace Lan2FA::Core
             if (!encOk || encryptedBytes.empty())
             {
                 res.status = SyncStatus::SyncPasswordRequired;
-                res.errorMessage = "本地加密同步载荷失败（密码长度需至少 4 位）";
+                res.errorMessage = "本地加密同步载荷失败（密码长度需至少 6 位）";
                 return res;
             }
 
@@ -1511,6 +1624,8 @@ namespace Lan2FA::Core
         if (hVal.empty() || hVal == "Bearer ") return;
         std::ostringstream body;
         body << "{\"device_id\":" << EscapeJson(deviceId) << "}";
-        SendHttpJson("POST", url, body.str(), hName, hVal, deviceId);
+        auto resp = SendHttpJson("POST", url, body.str(), hName, hVal, deviceId);
+        WipeString(hVal);
+        WipeString(resp.body);
     }
 }

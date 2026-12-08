@@ -6,9 +6,11 @@
 #include "Core/OtpUriParser.h"
 #include "Core/ProviderCatalog.h"
 #include "Core/SecurityService.h"
+#include "Core/SyncService.h"
 #include <robuffer.h>
 #include <UserConsentVerifierInterop.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -25,6 +27,24 @@ namespace Lan2FA::UI
 {
     namespace
     {
+        winrt::weak_ref<ContentDialog> g_activeDialog{ nullptr };
+        DispatcherQueueTimer g_clipboardClearTimer{ nullptr };
+        std::string g_clipboardExpectedSha256;
+
+        struct ActiveDialogScope
+        {
+            ContentDialog dlg{ nullptr };
+            explicit ActiveDialogScope(ContentDialog const& d) : dlg(d) { RegisterActiveContentDialog(dlg); }
+            ~ActiveDialogScope() { UnregisterActiveContentDialog(dlg); }
+        };
+
+        int ComputeBackoffSeconds(int consecutiveFailures)
+        {
+            if (consecutiveFailures < 5) return 0;
+            int shift = std::min(consecutiveFailures - 5, 4);
+            return std::min(30, 2 << shift); // 2, 4, 8, 16, 30s
+        }
+
         winrt::Windows::UI::Color ParseHexColor(const std::string& hex)
         {
             if (hex.size() == 7 && hex[0] == '#')
@@ -358,10 +378,11 @@ namespace Lan2FA::UI
         accountBox.Text(hstring(Utf8ToWide(inOutAccount.name)));
         root.Children().Append(accountBox);
 
-        TextBox secretBox;
+        PasswordBox secretBox;
         secretBox.Header(box_value(L"密钥 *"));
         secretBox.PlaceholderText(L"Base32");
-        secretBox.Text(hstring(Utf8ToWide(inOutAccount.secretBase32)));
+        secretBox.PasswordRevealMode(PasswordRevealMode::Peek);
+        secretBox.Password(hstring(Utf8ToWide(inOutAccount.secretBase32)));
         root.Children().Append(secretBox);
 
         // ==================== TEMPLATE-DRIVEN OTP SETTINGS ====================
@@ -695,9 +716,10 @@ namespace Lan2FA::UI
             ? inOutAccount.iconValue : "";
 
         dialog.PrimaryButtonClick([&](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
-            std::string rawSecret = WideToUtf8(secretBox.Text());
+            std::string rawSecret = WideToUtf8(secretBox.Password());
             if (!Base32::IsValid(rawSecret))
             {
+                if (!rawSecret.empty()) SecureZeroMemory(rawSecret.data(), rawSecret.size());
                 errBar.Message(L"密钥格式无效");
                 errBar.IsOpen(true);
                 args.Cancel(true);
@@ -708,6 +730,7 @@ namespace Lan2FA::UI
             std::string name = WideToUtf8(accountBox.Text());
             if (issuer.empty() && name.empty())
             {
+                SecureZeroMemory(rawSecret.data(), rawSecret.size());
                 errBar.Message(L"请填写提供商或账户");
                 errBar.IsOpen(true);
                 args.Cancel(true);
@@ -718,6 +741,7 @@ namespace Lan2FA::UI
             inOutAccount.issuer = issuer;
             inOutAccount.name = name;
             inOutAccount.secretBase32 = Base32::Normalize(rawSecret);
+            SecureZeroMemory(rawSecret.data(), rawSecret.size());
 
             int tIdx = typeCombo.SelectedIndex();
             inOutAccount.isSteam = (tIdx == 2);
@@ -761,7 +785,9 @@ namespace Lan2FA::UI
             validated = true;
         });
 
+        ActiveDialogScope activeScope(dialog);
         auto result = co_await dialog.ShowAsync();
+        secretBox.Password(L"");
         bool accepted = (result == ContentDialogResult::Primary && validated);
 
         // Clean up unused temporary cached icon files
@@ -933,6 +959,7 @@ namespace Lan2FA::UI
         root.Children().Append(sv);
 
         dialog.Content(root);
+        ActiveDialogScope activeScope(dialog);
         auto resDlg = co_await dialog.ShowAsync();
         if (resDlg == ContentDialogResult::Primary)
         {
@@ -946,8 +973,90 @@ namespace Lan2FA::UI
         co_return false;
     }
 
+    void RegisterActiveContentDialog(ContentDialog const& dialog)
+    {
+        g_activeDialog = dialog;
+    }
+
+    void UnregisterActiveContentDialog(ContentDialog const& dialog)
+    {
+        if (auto cur = g_activeDialog.get(); cur == dialog)
+            g_activeDialog = nullptr;
+    }
+
+    void DismissActiveContentDialog()
+    {
+        if (auto cur = g_activeDialog.get())
+        {
+            g_activeDialog = nullptr;
+            try { cur.Hide(); } catch (...) {}
+        }
+    }
+
+    void CopySensitiveTextToClipboard(
+        std::wstring_view text,
+        DispatcherQueue const& dispatcher,
+        int autoClearSeconds)
+    {
+        using namespace winrt::Windows::ApplicationModel::DataTransfer;
+        std::string utf8 = WideToUtf8(text);
+        std::string expectedHash = SyncService::ComputeSha256Hex(
+            reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size());
+        if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
+
+        DataPackage dp;
+        dp.SetText(hstring(text));
+
+        ClipboardContentOptions opts;
+        opts.IsAllowedInHistory(false);
+        opts.IsRoamable(false);
+        try
+        {
+            Clipboard::SetContentWithOptions(dp, opts);
+        }
+        catch (...)
+        {
+            Clipboard::SetContent(dp);
+        }
+
+        if (dispatcher && autoClearSeconds > 0 && !expectedHash.empty())
+        {
+            g_clipboardExpectedSha256 = expectedHash;
+            if (g_clipboardClearTimer)
+            {
+                g_clipboardClearTimer.Stop();
+            }
+            g_clipboardClearTimer = dispatcher.CreateTimer();
+            g_clipboardClearTimer.Interval(std::chrono::seconds(autoClearSeconds));
+            g_clipboardClearTimer.IsRepeating(false);
+            g_clipboardClearTimer.Tick([expectedHash](DispatcherQueueTimer const&, winrt::Windows::Foundation::IInspectable const&) -> fire_and_forget {
+                if (g_clipboardExpectedSha256 != expectedHash) co_return;
+                try
+                {
+                    auto content = Clipboard::GetContent();
+                    if (content && content.Contains(StandardDataFormats::Text()))
+                    {
+                        auto curText = co_await content.GetTextAsync();
+                        std::string curUtf8 = WideToUtf8(curText);
+                        std::string curHash = SyncService::ComputeSha256Hex(
+                            reinterpret_cast<const uint8_t*>(curUtf8.data()), curUtf8.size());
+                        if (!curUtf8.empty()) SecureZeroMemory(curUtf8.data(), curUtf8.size());
+                        if (curHash == expectedHash && g_clipboardExpectedSha256 == expectedHash)
+                        {
+                            Clipboard::Clear();
+                            g_clipboardExpectedSha256.clear();
+                        }
+                    }
+                }
+                catch (...) {}
+            });
+            g_clipboardClearTimer.Start();
+        }
+    }
+
     winrt::Windows::Foundation::IAsyncAction ShowAccountQrDialogAsync(
         XamlRoot xamlRoot,
+        DispatcherQueue dispatcher,
         OtpAccount const& account)
     {
         std::string uri = OtpUriParser::BuildOtpAuthUri(account);
@@ -991,13 +1100,15 @@ namespace Lan2FA::UI
 
         dialog.Content(panel);
 
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
         if (res == ContentDialogResult::Primary)
         {
-            winrt::Windows::ApplicationModel::DataTransfer::DataPackage dp;
-            dp.SetText(hstring(Utf8ToWide(uri)));
-            winrt::Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(dp);
+            std::wstring wUri = Utf8ToWide(uri);
+            CopySensitiveTextToClipboard(wUri, dispatcher, 30);
+            if (!wUri.empty()) SecureZeroMemory(wUri.data(), wUri.size() * sizeof(wchar_t));
         }
+        if (!uri.empty()) SecureZeroMemory(uri.data(), uri.size());
     }
 
     winrt::Windows::Foundation::IAsyncOperation<bool> ShowConfirmDeleteDialogAsync(
@@ -1012,6 +1123,25 @@ namespace Lan2FA::UI
         dialog.CloseButtonText(L"取消");
         dialog.DefaultButton(ContentDialogButton::Close);
 
+        ActiveDialogScope activeScope(dialog);
+        auto res = co_await dialog.ShowAsync();
+        co_return (res == ContentDialogResult::Primary);
+    }
+
+    winrt::Windows::Foundation::IAsyncOperation<bool> ShowConfirmCloudDowngradeDialogAsync(
+        XamlRoot xamlRoot)
+    {
+        ContentDialog dialog;
+        ConfigureDialog(dialog, xamlRoot);
+        dialog.Title(box_value(L"确认降级云同步加密方式"));
+        dialog.Content(box_value(
+            L"关闭应用锁后，云端密文将从「零知识密码端到端加密」切换为「服务端托管密钥加密（免密同步）」。\n\n"
+            L"在此模式下，同步服务器将持有用于加解密云端数据的 vault_key。确定继续降级吗？"));
+        dialog.PrimaryButtonText(L"确认降级");
+        dialog.CloseButtonText(L"保持密码加密");
+        dialog.DefaultButton(ContentDialogButton::Close);
+
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
         co_return (res == ContentDialogResult::Primary);
     }
@@ -1080,6 +1210,7 @@ namespace Lan2FA::UI
         dialog.CloseButtonText(L"取消");
         dialog.DefaultButton(ContentDialogButton::Primary);
 
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
         if (res == ContentDialogResult::Primary) co_return 1;
         if (res == ContentDialogResult::Secondary) co_return 2;
@@ -1088,16 +1219,20 @@ namespace Lan2FA::UI
 
     winrt::Windows::Foundation::IAsyncOperation<bool> ShowSetPasswordDialogAsync(
         XamlRoot xamlRoot,
+        DispatcherQueue dispatcher,
         bool requireCurrentPassword,
         std::string currentSaltHex,
         std::string currentHashHex,
+        uint32_t currentKdfIterations,
         std::string& outNewSaltHex,
         std::string& outNewHashHex,
+        uint32_t& outNewKdfIterations,
         std::string* outRawNewPassword,
         std::string* outRawCurrentPassword)
     {
         if (outRawNewPassword) outRawNewPassword->clear();
         if (outRawCurrentPassword) outRawCurrentPassword->clear();
+        outNewKdfIterations = SecurityService::kPbkdf2Iterations;
 
         ContentDialog dialog;
         ConfigureDialog(dialog, xamlRoot);
@@ -1120,7 +1255,7 @@ namespace Lan2FA::UI
 
         PasswordBox newBox;
         newBox.Header(box_value(requireCurrentPassword ? L"新密码" : L"密码"));
-        newBox.PlaceholderText(L"至少 4 位字符");
+        newBox.PlaceholderText(L"至少 6 位字符");
         panel.Children().Append(newBox);
 
         PasswordBox confirmBox;
@@ -1137,98 +1272,145 @@ namespace Lan2FA::UI
 
         dialog.Content(panel);
 
-        bool validated = false;
-        dialog.PrimaryButtonClick([&](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
-            auto showErr = [&](hstring msg) {
-                errText.Text(msg);
-                errText.Visibility(Visibility::Visible);
-                args.Cancel(true);
-            };
-
-            std::string verifiedCurrentPw;
-            if (requireCurrentPassword)
+        struct SetPwState
+        {
+            bool validated = false;
+            bool busy = false;
+            int failCount = 0;
+            std::chrono::steady_clock::time_point lockoutUntil{};
+            std::string salt;
+            std::string hash;
+            std::string rawNewPw;
+            std::string rawCurPw;
+            ~SetPwState()
             {
-                std::string curPw = WideToUtf8(currentBox.Password());
-                bool okCur = SecurityService::VerifyPassword(curPw, currentSaltHex, currentHashHex);
-                if (!okCur)
-                {
-                    if (!curPw.empty()) SecureZeroMemory(curPw.data(), curPw.size());
-                    showErr(L"当前密码错误");
-                    currentBox.Password(L"");
-                    currentBox.Focus(FocusState::Programmatic);
-                    return;
-                }
-                if (outRawCurrentPassword)
-                    verifiedCurrentPw = std::move(curPw);
-                else if (!curPw.empty())
-                    SecureZeroMemory(curPw.data(), curPw.size());
+                if (!rawNewPw.empty()) SecureZeroMemory(rawNewPw.data(), rawNewPw.size());
+                if (!rawCurPw.empty()) SecureZeroMemory(rawCurPw.data(), rawCurPw.size());
+            }
+        };
+        auto st = std::make_shared<SetPwState>();
+
+        dialog.PrimaryButtonClick([st, dispatcher, requireCurrentPassword, currentSaltHex, currentHashHex, currentKdfIterations,
+                                   wantRawNew = (outRawNewPassword != nullptr), wantRawCur = (outRawCurrentPassword != nullptr),
+                                   currentBox, newBox, confirmBox, errText, dialog](
+                                      ContentDialog const&, ContentDialogButtonClickEventArgs const& args) -> fire_and_forget {
+            if (st->busy)
+            {
+                args.Cancel(true);
+                co_return;
             }
 
+            auto now = std::chrono::steady_clock::now();
+            if (requireCurrentPassword && now < st->lockoutUntil)
+            {
+                auto rem = std::chrono::duration_cast<std::chrono::seconds>(st->lockoutUntil - now).count() + 1;
+                errText.Text(hstring(L"密码错误次数过多，请 " + std::to_wstring(rem) + L" 秒后重试"));
+                errText.Visibility(Visibility::Visible);
+                args.Cancel(true);
+                co_return;
+            }
+
+            std::string curPw = requireCurrentPassword ? WideToUtf8(currentBox.Password()) : std::string{};
             std::string pw = WideToUtf8(newBox.Password());
             std::string confirm = WideToUtf8(confirmBox.Password());
 
             if (pw.size() < static_cast<size_t>(SecurityService::kMinPasswordLength))
             {
-                if (!verifiedCurrentPw.empty()) SecureZeroMemory(verifiedCurrentPw.data(), verifiedCurrentPw.size());
+                if (!curPw.empty()) SecureZeroMemory(curPw.data(), curPw.size());
                 if (!pw.empty()) SecureZeroMemory(pw.data(), pw.size());
                 if (!confirm.empty()) SecureZeroMemory(confirm.data(), confirm.size());
-                showErr(L"密码长度至少为 4 位");
+                errText.Text(L"密码长度至少为 6 位");
+                errText.Visibility(Visibility::Visible);
                 newBox.Focus(FocusState::Programmatic);
-                return;
+                args.Cancel(true);
+                co_return;
             }
 
             if (pw != confirm)
             {
-                if (!verifiedCurrentPw.empty()) SecureZeroMemory(verifiedCurrentPw.data(), verifiedCurrentPw.size());
+                if (!curPw.empty()) SecureZeroMemory(curPw.data(), curPw.size());
                 SecureZeroMemory(pw.data(), pw.size());
                 SecureZeroMemory(confirm.data(), confirm.size());
-                showErr(L"两次输入的密码不一致");
+                errText.Text(L"两次输入的密码不一致");
+                errText.Visibility(Visibility::Visible);
                 confirmBox.Password(L"");
                 confirmBox.Focus(FocusState::Programmatic);
-                return;
+                args.Cancel(true);
+                co_return;
             }
-
-            std::string salt, hash;
-            bool hashed = SecurityService::HashPassword(pw, salt, hash);
             SecureZeroMemory(confirm.data(), confirm.size());
+
+            auto deferral = args.GetDeferral();
+            st->busy = true;
+            dialog.IsPrimaryButtonEnabled(false);
+            errText.Visibility(Visibility::Collapsed);
+
+            co_await resume_background();
+            bool curOk = true;
+            if (requireCurrentPassword)
+                curOk = SecurityService::VerifyPassword(curPw, currentSaltHex, currentHashHex, currentKdfIterations);
+
+            std::string newSalt, newHash;
+            bool hashed = curOk && SecurityService::HashPassword(pw, newSalt, newHash, SecurityService::kPbkdf2Iterations);
+            co_await wil::resume_foreground(dispatcher);
+
+            st->busy = false;
+            dialog.IsPrimaryButtonEnabled(true);
+
+            if (!curOk)
+            {
+                if (!curPw.empty()) SecureZeroMemory(curPw.data(), curPw.size());
+                SecureZeroMemory(pw.data(), pw.size());
+                st->failCount++;
+                int backoff = ComputeBackoffSeconds(st->failCount);
+                if (backoff > 0)
+                    st->lockoutUntil = std::chrono::steady_clock::now() + std::chrono::seconds(backoff);
+                errText.Text(backoff > 0
+                    ? hstring(L"当前密码错误，请 " + std::to_wstring(backoff) + L" 秒后重试")
+                    : L"当前密码错误");
+                errText.Visibility(Visibility::Visible);
+                currentBox.Password(L"");
+                currentBox.Focus(FocusState::Programmatic);
+                args.Cancel(true);
+                deferral.Complete();
+                co_return;
+            }
 
             if (!hashed)
             {
-                if (!verifiedCurrentPw.empty()) SecureZeroMemory(verifiedCurrentPw.data(), verifiedCurrentPw.size());
+                if (!curPw.empty()) SecureZeroMemory(curPw.data(), curPw.size());
                 SecureZeroMemory(pw.data(), pw.size());
-                showErr(L"密码加密失败，请重试");
-                return;
+                errText.Text(L"密码加密失败，请重试");
+                errText.Visibility(Visibility::Visible);
+                args.Cancel(true);
+                deferral.Complete();
+                co_return;
             }
 
-            if (outRawNewPassword)
-                *outRawNewPassword = std::move(pw);
-            else
-                SecureZeroMemory(pw.data(), pw.size());
-
-            if (outRawCurrentPassword)
-                *outRawCurrentPassword = std::move(verifiedCurrentPw);
-            else if (!verifiedCurrentPw.empty())
-                SecureZeroMemory(verifiedCurrentPw.data(), verifiedCurrentPw.size());
-
-            outNewSaltHex = std::move(salt);
-            outNewHashHex = std::move(hash);
-            validated = true;
+            st->salt = std::move(newSalt);
+            st->hash = std::move(newHash);
+            if (wantRawNew) st->rawNewPw = std::move(pw);
+            else SecureZeroMemory(pw.data(), pw.size());
+            if (wantRawCur) st->rawCurPw = std::move(curPw);
+            else if (!curPw.empty()) SecureZeroMemory(curPw.data(), curPw.size());
+            st->validated = true;
+            deferral.Complete();
         });
 
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
-        bool ok = (res == ContentDialogResult::Primary && validated);
-        if (!ok)
+        if (requireCurrentPassword) currentBox.Password(L"");
+        newBox.Password(L"");
+        confirmBox.Password(L"");
+
+        bool ok = (res == ContentDialogResult::Primary && st->validated);
+        if (ok)
         {
-            if (outRawNewPassword && !outRawNewPassword->empty())
-            {
-                SecureZeroMemory(outRawNewPassword->data(), outRawNewPassword->size());
-                outRawNewPassword->clear();
-            }
-            if (outRawCurrentPassword && !outRawCurrentPassword->empty())
-            {
-                SecureZeroMemory(outRawCurrentPassword->data(), outRawCurrentPassword->size());
-                outRawCurrentPassword->clear();
-            }
+            outNewSaltHex = std::move(st->salt);
+            outNewHashHex = std::move(st->hash);
+            outNewKdfIterations = SecurityService::kPbkdf2Iterations;
+            if (outRawNewPassword) *outRawNewPassword = std::move(st->rawNewPw);
+            if (outRawCurrentPassword) *outRawCurrentPassword = std::move(st->rawCurPw);
         }
         co_return ok;
     }
@@ -1236,15 +1418,17 @@ namespace Lan2FA::UI
     winrt::Windows::Foundation::IAsyncOperation<bool> ShowVerifyIdentityDialogAsync(
         XamlRoot xamlRoot,
         HWND ownerHwnd,
+        DispatcherQueue dispatcher,
         AppSettings const& settings,
         hstring reason,
-        std::string* outVerifiedAppPassword)
+        std::string* outVerifiedAppPassword,
+        bool forceAppPassword)
     {
         if (outVerifiedAppPassword) outVerifiedAppPassword->clear();
-        if (!settings.IsSecurityActive())
+        if (!settings.IsSecurityActive() && !forceAppPassword)
             co_return true;
 
-        if (settings.useWindowsHello)
+        if (!forceAppPassword && settings.useWindowsHello)
         {
             bool ok = co_await RequestWindowsHelloAsync(ownerHwnd, reason);
             if (ok) co_return true;
@@ -1286,37 +1470,95 @@ namespace Lan2FA::UI
 
         dialog.Content(panel);
 
-        bool verified = false;
+        struct VerifyState
+        {
+            bool verified = false;
+            bool busy = false;
+            int failCount = 0;
+            std::chrono::steady_clock::time_point lockoutUntil{};
+            std::string rawPw;
+            ~VerifyState()
+            {
+                if (!rawPw.empty()) SecureZeroMemory(rawPw.data(), rawPw.size());
+            }
+        };
+        auto st = std::make_shared<VerifyState>();
         std::string saltCopy = settings.passwordSaltHex;
         std::string hashCopy = settings.passwordHashHex;
+        uint32_t kdfIter = settings.passwordKdfIterations;
 
-        dialog.PrimaryButtonClick([&](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
+        dialog.PrimaryButtonClick([st, dispatcher, saltCopy, hashCopy, kdfIter, wantRaw = (outVerifiedAppPassword != nullptr),
+                                   pwBox, errText, dialog](
+                                      ContentDialog const&, ContentDialogButtonClickEventArgs const& args) -> fire_and_forget {
+            if (st->busy)
+            {
+                args.Cancel(true);
+                co_return;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (now < st->lockoutUntil)
+            {
+                auto rem = std::chrono::duration_cast<std::chrono::seconds>(st->lockoutUntil - now).count() + 1;
+                errText.Text(hstring(L"尝试次数过多，请 " + std::to_wstring(rem) + L" 秒后重试"));
+                errText.Visibility(Visibility::Visible);
+                args.Cancel(true);
+                co_return;
+            }
+
             std::string pw = WideToUtf8(pwBox.Password());
-            bool ok = SecurityService::VerifyPassword(pw, saltCopy, hashCopy);
+            if (pw.empty())
+            {
+                errText.Text(L"请输入应用密码");
+                errText.Visibility(Visibility::Visible);
+                pwBox.Focus(FocusState::Programmatic);
+                args.Cancel(true);
+                co_return;
+            }
+
+            auto deferral = args.GetDeferral();
+            st->busy = true;
+            dialog.IsPrimaryButtonEnabled(false);
+            errText.Visibility(Visibility::Collapsed);
+
+            co_await resume_background();
+            bool ok = SecurityService::VerifyPassword(pw, saltCopy, hashCopy, kdfIter);
+            co_await wil::resume_foreground(dispatcher);
+
+            st->busy = false;
+            dialog.IsPrimaryButtonEnabled(true);
+
             if (!ok)
             {
-                if (!pw.empty()) SecureZeroMemory(pw.data(), pw.size());
-                errText.Text(L"密码错误");
+                SecureZeroMemory(pw.data(), pw.size());
+                st->failCount++;
+                int backoff = ComputeBackoffSeconds(st->failCount);
+                if (backoff > 0)
+                    st->lockoutUntil = std::chrono::steady_clock::now() + std::chrono::seconds(backoff);
+                errText.Text(backoff > 0
+                    ? hstring(L"密码错误，请 " + std::to_wstring(backoff) + L" 秒后重试")
+                    : L"密码错误");
                 errText.Visibility(Visibility::Visible);
                 pwBox.Password(L"");
                 pwBox.Focus(FocusState::Programmatic);
                 args.Cancel(true);
-                return;
+                deferral.Complete();
+                co_return;
             }
-            if (outVerifiedAppPassword)
-                *outVerifiedAppPassword = std::move(pw);
-            else if (!pw.empty())
-                SecureZeroMemory(pw.data(), pw.size());
-            verified = true;
+
+            if (wantRaw) st->rawPw = std::move(pw);
+            else SecureZeroMemory(pw.data(), pw.size());
+            st->verified = true;
+            deferral.Complete();
         });
 
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
-        bool ok = (res == ContentDialogResult::Primary && verified);
-        if (!ok && outVerifiedAppPassword && !outVerifiedAppPassword->empty())
-        {
-            SecureZeroMemory(outVerifiedAppPassword->data(), outVerifiedAppPassword->size());
-            outVerifiedAppPassword->clear();
-        }
+        pwBox.Password(L"");
+
+        bool ok = (res == ContentDialogResult::Primary && st->verified);
+        if (ok && outVerifiedAppPassword)
+            *outVerifiedAppPassword = std::move(st->rawPw);
         co_return ok;
     }
 
@@ -1346,7 +1588,7 @@ namespace Lan2FA::UI
 
         PasswordBox pwBox;
         pwBox.Header(box_value(L"密码"));
-        pwBox.PlaceholderText(L"至少 4 位字符");
+        pwBox.PlaceholderText(L"至少 6 位字符");
         panel.Children().Append(pwBox);
 
         PasswordBox confirmBox;
@@ -1372,7 +1614,7 @@ namespace Lan2FA::UI
             {
                 if (!pw.empty()) SecureZeroMemory(pw.data(), pw.size());
                 if (!confirm.empty()) SecureZeroMemory(confirm.data(), confirm.size());
-                errText.Text(L"密码长度至少为 4 位");
+                errText.Text(L"密码长度至少为 6 位");
                 errText.Visibility(Visibility::Visible);
                 pwBox.Focus(FocusState::Programmatic);
                 args.Cancel(true);
@@ -1396,7 +1638,10 @@ namespace Lan2FA::UI
             accepted = true;
         });
 
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
+        pwBox.Password(L"");
+        confirmBox.Password(L"");
         if (res != ContentDialogResult::Primary || !accepted)
         {
             if (!outPassword.empty())
@@ -1411,6 +1656,7 @@ namespace Lan2FA::UI
 
     winrt::Windows::Foundation::IAsyncOperation<bool> ShowDecryptLanpDialogAsync(
         XamlRoot xamlRoot,
+        DispatcherQueue dispatcher,
         hstring fileName,
         std::vector<uint8_t> encryptedBytes,
         std::string& outPlaintextJson)
@@ -1448,8 +1694,27 @@ namespace Lan2FA::UI
 
         dialog.Content(panel);
 
-        bool decrypted = false;
-        dialog.PrimaryButtonClick([&](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
+        struct DecryptState
+        {
+            bool decrypted = false;
+            bool busy = false;
+            std::vector<uint8_t> cipher;
+            std::string plainJson;
+            ~DecryptState()
+            {
+                if (!plainJson.empty()) SecureZeroMemory(plainJson.data(), plainJson.size());
+            }
+        };
+        auto st = std::make_shared<DecryptState>();
+        st->cipher = std::move(encryptedBytes);
+
+        dialog.PrimaryButtonClick([st, dispatcher, pwBox, errText, dialog](
+                                      ContentDialog const&, ContentDialogButtonClickEventArgs const& args) -> fire_and_forget {
+            if (st->busy)
+            {
+                args.Cancel(true);
+                co_return;
+            }
             std::string pw = WideToUtf8(pwBox.Password());
             if (pw.empty())
             {
@@ -1457,42 +1722,53 @@ namespace Lan2FA::UI
                 errText.Visibility(Visibility::Visible);
                 pwBox.Focus(FocusState::Programmatic);
                 args.Cancel(true);
-                return;
+                co_return;
             }
 
+            auto deferral = args.GetDeferral();
+            st->busy = true;
+            dialog.IsPrimaryButtonEnabled(false);
+            errText.Visibility(Visibility::Collapsed);
+
             std::string plain;
-            bool ok = SecurityService::DecryptLanpBackup(encryptedBytes.data(), encryptedBytes.size(), pw, plain);
+            co_await resume_background();
+            bool ok = SecurityService::DecryptLanpBackup(st->cipher.data(), st->cipher.size(), pw, plain);
             SecureZeroMemory(pw.data(), pw.size());
+            co_await wil::resume_foreground(dispatcher);
+
+            st->busy = false;
+            dialog.IsPrimaryButtonEnabled(true);
 
             if (!ok)
             {
+                if (!plain.empty()) SecureZeroMemory(plain.data(), plain.size());
                 errText.Text(L"密码错误或文件已损坏");
                 errText.Visibility(Visibility::Visible);
                 pwBox.Password(L"");
                 pwBox.Focus(FocusState::Programmatic);
                 args.Cancel(true);
-                return;
+                deferral.Complete();
+                co_return;
             }
 
-            outPlaintextJson = std::move(plain);
-            decrypted = true;
+            st->plainJson = std::move(plain);
+            st->decrypted = true;
+            deferral.Complete();
         });
 
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
-        if (res != ContentDialogResult::Primary || !decrypted)
-        {
-            if (!outPlaintextJson.empty())
-            {
-                SecureZeroMemory(outPlaintextJson.data(), outPlaintextJson.size());
-                outPlaintextJson.clear();
-            }
+        pwBox.Password(L"");
+        if (res != ContentDialogResult::Primary || !st->decrypted)
             co_return false;
-        }
+
+        outPlaintextJson = std::move(st->plainJson);
         co_return true;
     }
 
     winrt::Windows::Foundation::IAsyncOperation<bool> ShowSyncPasswordDialogAsync(
         XamlRoot xamlRoot,
+        DispatcherQueue dispatcher,
         bool isCreatingNew,
         hstring title,
         hstring subtitle,
@@ -1500,12 +1776,13 @@ namespace Lan2FA::UI
         std::string& outPassword,
         hstring fieldLabel,
         std::string verifyLocalSaltHex,
-        std::string verifyLocalHashHex)
+        std::string verifyLocalHashHex,
+        uint32_t verifyLocalKdfIterations)
     {
         outPassword.clear();
 
         std::wstring labelW = fieldLabel.empty()
-            ? (isCreatingNew ? L"同步密码" : L"同步密码")
+            ? L"同步密码"
             : std::wstring(fieldLabel);
 
         ContentDialog dialog;
@@ -1531,7 +1808,7 @@ namespace Lan2FA::UI
 
         PasswordBox pwBox;
         pwBox.Header(box_value(hstring(isCreatingNew ? labelW : (L"输入" + labelW))));
-        pwBox.PlaceholderText(hstring(isCreatingNew ? L"至少 4 位字符" : (L"输入" + labelW)));
+        pwBox.PlaceholderText(hstring(isCreatingNew ? L"至少 6 位字符" : (L"输入" + labelW)));
         panel.Children().Append(pwBox);
 
         PasswordBox confirmBox;
@@ -1559,29 +1836,58 @@ namespace Lan2FA::UI
 
         dialog.Content(panel);
 
-        bool accepted = false;
-        bool checkLocalHash = (!isCreatingNew && !verifyLocalSaltHex.empty() && !verifyLocalHashHex.empty());
-        dialog.PrimaryButtonClick([&](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
-            std::string pw = WideToUtf8(pwBox.Password());
-            if (pw.size() < static_cast<size_t>(SecurityService::kMinPasswordLength))
+        struct SyncPwState
+        {
+            bool accepted = false;
+            bool busy = false;
+            int failCount = 0;
+            std::chrono::steady_clock::time_point lockoutUntil{};
+            std::string pw;
+            ~SyncPwState()
             {
                 if (!pw.empty()) SecureZeroMemory(pw.data(), pw.size());
-                errText.Text(hstring(labelW + L"长度至少为 4 位"));
-                errText.Visibility(Visibility::Visible);
-                pwBox.Focus(FocusState::Programmatic);
+            }
+        };
+        auto st = std::make_shared<SyncPwState>();
+        bool checkLocalHash = (!isCreatingNew && !verifyLocalSaltHex.empty() && !verifyLocalHashHex.empty());
+
+        dialog.PrimaryButtonClick([st, dispatcher, isCreatingNew, checkLocalHash, labelW,
+                                   verifyLocalSaltHex, verifyLocalHashHex, verifyLocalKdfIterations,
+                                   pwBox, confirmBox, errText, dialog](
+                                      ContentDialog const&, ContentDialogButtonClickEventArgs const& args) -> fire_and_forget {
+            if (st->busy)
+            {
                 args.Cancel(true);
-                return;
+                co_return;
             }
 
-            if (checkLocalHash && !SecurityService::VerifyPassword(pw, verifyLocalSaltHex, verifyLocalHashHex))
+            auto now = std::chrono::steady_clock::now();
+            if (checkLocalHash && now < st->lockoutUntil)
             {
-                SecureZeroMemory(pw.data(), pw.size());
-                errText.Text(hstring(labelW + L"错误，请重新输入"));
+                auto rem = std::chrono::duration_cast<std::chrono::seconds>(st->lockoutUntil - now).count() + 1;
+                errText.Text(hstring(L"尝试次数过多，请 " + std::to_wstring(rem) + L" 秒后重试"));
                 errText.Visibility(Visibility::Visible);
-                pwBox.Password(L"");
+                args.Cancel(true);
+                co_return;
+            }
+
+            std::string pw = WideToUtf8(pwBox.Password());
+            if (isCreatingNew && pw.size() < static_cast<size_t>(SecurityService::kMinPasswordLength))
+            {
+                if (!pw.empty()) SecureZeroMemory(pw.data(), pw.size());
+                errText.Text(hstring(labelW + L"长度至少为 6 位"));
+                errText.Visibility(Visibility::Visible);
                 pwBox.Focus(FocusState::Programmatic);
                 args.Cancel(true);
-                return;
+                co_return;
+            }
+            if (!isCreatingNew && pw.empty())
+            {
+                errText.Text(hstring(L"请输入" + labelW));
+                errText.Visibility(Visibility::Visible);
+                pwBox.Focus(FocusState::Programmatic);
+                args.Cancel(true);
+                co_return;
             }
 
             if (isCreatingNew)
@@ -1596,25 +1902,126 @@ namespace Lan2FA::UI
                     confirmBox.Password(L"");
                     confirmBox.Focus(FocusState::Programmatic);
                     args.Cancel(true);
-                    return;
+                    co_return;
                 }
                 if (!confirm.empty()) SecureZeroMemory(confirm.data(), confirm.size());
             }
 
-            outPassword = std::move(pw);
-            accepted = true;
+            if (checkLocalHash)
+            {
+                auto deferral = args.GetDeferral();
+                st->busy = true;
+                dialog.IsPrimaryButtonEnabled(false);
+                errText.Visibility(Visibility::Collapsed);
+
+                co_await resume_background();
+                bool ok = SecurityService::VerifyPassword(pw, verifyLocalSaltHex, verifyLocalHashHex, verifyLocalKdfIterations);
+                co_await wil::resume_foreground(dispatcher);
+
+                st->busy = false;
+                dialog.IsPrimaryButtonEnabled(true);
+
+                if (!ok)
+                {
+                    SecureZeroMemory(pw.data(), pw.size());
+                    st->failCount++;
+                    int backoff = ComputeBackoffSeconds(st->failCount);
+                    if (backoff > 0)
+                        st->lockoutUntil = std::chrono::steady_clock::now() + std::chrono::seconds(backoff);
+                    errText.Text(backoff > 0
+                        ? hstring(labelW + L"错误，请 " + std::to_wstring(backoff) + L" 秒后重试")
+                        : hstring(labelW + L"错误，请重新输入"));
+                    errText.Visibility(Visibility::Visible);
+                    pwBox.Password(L"");
+                    pwBox.Focus(FocusState::Programmatic);
+                    args.Cancel(true);
+                    deferral.Complete();
+                    co_return;
+                }
+
+                st->pw = std::move(pw);
+                st->accepted = true;
+                deferral.Complete();
+                co_return;
+            }
+
+            st->pw = std::move(pw);
+            st->accepted = true;
         });
 
+        ActiveDialogScope activeScope(dialog);
         auto res = co_await dialog.ShowAsync();
-        if (res != ContentDialogResult::Primary || !accepted)
-        {
-            if (!outPassword.empty())
-            {
-                SecureZeroMemory(outPassword.data(), outPassword.size());
-                outPassword.clear();
-            }
+        pwBox.Password(L"");
+        if (isCreatingNew) confirmBox.Password(L"");
+        if (res != ContentDialogResult::Primary || !st->accepted)
             co_return false;
-        }
+
+        outPassword = std::move(st->pw);
         co_return true;
+    }
+
+    winrt::Windows::Foundation::IAsyncOperation<int> ShowUpdateAvailableDialogAsync(
+        XamlRoot xamlRoot,
+        hstring title,
+        hstring subtitle,
+        hstring releaseNotes,
+        hstring primaryButtonText,
+        hstring secondaryButtonText)
+    {
+        ContentDialog dialog;
+        ConfigureDialog(dialog, xamlRoot);
+        dialog.Title(box_value(title));
+        if (!primaryButtonText.empty())
+            dialog.PrimaryButtonText(primaryButtonText);
+        if (!secondaryButtonText.empty())
+            dialog.SecondaryButtonText(secondaryButtonText);
+        dialog.CloseButtonText(L"稍后");
+        dialog.DefaultButton(primaryButtonText.empty() ? ContentDialogButton::Secondary : ContentDialogButton::Primary);
+
+        StackPanel panel;
+        panel.Spacing(10);
+        panel.MinWidth(380);
+        panel.MaxWidth(460);
+
+        if (!subtitle.empty())
+        {
+            TextBlock sub;
+            sub.Text(subtitle);
+            sub.Opacity(0.82);
+            sub.TextWrapping(TextWrapping::Wrap);
+            panel.Children().Append(sub);
+        }
+
+        if (!releaseNotes.empty())
+        {
+            ScrollViewer sv;
+            sv.MaxHeight(220);
+            sv.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+
+            Border box;
+            box.CornerRadius({ 8, 8, 8, 8 });
+            box.Padding({ 12, 10, 12, 10 });
+            box.Background(SolidColorBrush(
+                dialog.RequestedTheme() == ElementTheme::Dark
+                    ? winrt::Windows::UI::ColorHelper::FromArgb(24, 255, 255, 255)
+                    : winrt::Windows::UI::ColorHelper::FromArgb(14, 0, 0, 0)));
+
+            TextBlock notes;
+            notes.Text(releaseNotes);
+            notes.FontSize(12);
+            notes.Opacity(0.88);
+            notes.TextWrapping(TextWrapping::Wrap);
+            notes.IsTextSelectionEnabled(true);
+            box.Child(notes);
+            sv.Content(box);
+            panel.Children().Append(sv);
+        }
+
+        dialog.Content(panel);
+
+        auto res = co_await dialog.ShowAsync();
+        if (res == ContentDialogResult::Primary) co_return 1;
+        if (res == ContentDialogResult::Secondary) co_return 2;
+        co_return 0;
     }
 }

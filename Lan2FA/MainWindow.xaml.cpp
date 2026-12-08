@@ -4,6 +4,7 @@
 #include "MainWindow.g.cpp"
 #endif
 
+#include "Core/AppVersion.h"
 #include "Core/Base32.h"
 #include "Core/IconService.h"
 #include "Core/OtpEngine.h"
@@ -13,10 +14,12 @@
 #include "Core/SecurityService.h"
 #include "Core/SyncConfig.h"
 #include "Core/SyncService.h"
+#include "Core/UpdateService.h"
 #include "UI/CameraScanner.h"
 #include "UI/Dialogs.h"
 #include "UI/FluentMotion.h"
 
+#include <winrt/Windows.Services.Store.h>
 #include <dwmapi.h>
 #include <malloc.h>
 #include <algorithm>
@@ -109,12 +112,17 @@ namespace winrt::Lan2FA::implementation
             m_settings.syncDeviceId = GenerateUuidV4();
             m_vault.SaveSettings(m_settings);
         }
-        bool startLocked = m_settings.IsSecurityActive();
+        bool startLocked = m_settings.IsSecurityActive() ||
+                           (m_vault.InspectVaultProtection() != VaultProtection::None);
         if (!startLocked)
         {
             m_vault.LoadVaultData(m_accounts, m_tombstones);
             m_vault.LoadSyncCredentials(m_syncCred);
         }
+
+        Closed([this](IInspectable const&, WindowEventArgs const&) {
+            WipeLoadedAccounts();
+        });
 
         ConfigureFluentWindow();
         SyncSettingsControls();
@@ -173,8 +181,9 @@ namespace winrt::Lan2FA::implementation
                         {
                             if (m_settings.hideCodes) HideAllRevealedCodes();
                             if (m_settings.IsSecurityActive() && m_settings.autoLockMinutes == -1 &&
-                                !m_isLocked && !m_dialogOpen && !m_captureBusy)
+                                !m_isLocked && !m_captureBusy && !m_securityBusy)
                             {
+                                ::Lan2FA::UI::DismissActiveContentDialog();
                                 LockApp(false);
                             }
                         }
@@ -205,12 +214,15 @@ namespace winrt::Lan2FA::implementation
         m_idleLockTimer = DispatcherQueue().CreateTimer();
         m_idleLockTimer.Interval(std::chrono::seconds(10));
         m_idleLockTimer.Tick([this](Microsoft::UI::Dispatching::DispatcherQueueTimer const&, IInspectable const&) {
-            if (m_isLocked || m_dialogOpen || m_captureBusy || !m_settings.IsSecurityActive() || m_settings.autoLockMinutes <= 0)
+            if (m_isLocked || m_captureBusy || m_securityBusy || !m_settings.IsSecurityActive() || m_settings.autoLockMinutes <= 0)
                 return;
             auto elapsedSec = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now() - m_lastActivityTime).count();
             if (elapsedSec >= static_cast<int64_t>(m_settings.autoLockMinutes) * 60)
+            {
+                ::Lan2FA::UI::DismissActiveContentDialog();
                 LockApp(false);
+            }
         });
 
         RootGrid().Loaded([this](IInspectable const&, RoutedEventArgs const&) {
@@ -235,6 +247,11 @@ namespace winrt::Lan2FA::implementation
             else
             {
                 NavView().Focus(FocusState::Programmatic);
+                if (!m_startupUpdateChecked)
+                {
+                    m_startupUpdateChecked = true;
+                    CheckForUpdatesAsync(true);
+                }
             }
         });
 
@@ -247,6 +264,11 @@ namespace winrt::Lan2FA::implementation
             RefreshFilteredAccounts();
             UpdateIdleLockTimer();
         }
+    }
+
+    MainWindow::~MainWindow()
+    {
+        WipeLoadedAccounts();
     }
 
     HWND MainWindow::GetHwnd() const
@@ -427,6 +449,7 @@ namespace winrt::Lan2FA::implementation
         m_loadingSettings = false;
         SyncSecurityControls();
         SyncCloudControls();
+        SyncUpdateControls();
     }
 
     void MainWindow::SyncSecurityControls()
@@ -499,25 +522,33 @@ namespace winrt::Lan2FA::implementation
 
     void MainWindow::WipeLoadedAccounts()
     {
-        for (auto& acc : m_accounts)
+        if (!m_sessionVaultPassword.empty())
         {
-            if (!acc.secretBase32.empty())
-                SecureZeroMemory(acc.secretBase32.data(), acc.secretBase32.size());
+            SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+            m_sessionVaultPassword.clear();
         }
+        for (auto& acc : m_accounts)
+            acc.ClearSecure();
         m_accounts.clear();
         m_tombstones.clear();
         m_syncCred.ClearSecure();
+        for (auto& [id, item] : m_itemPool)
+        {
+            if (item) item->ClearSecrets();
+        }
         m_displayedAccounts.Clear();
         m_itemPool.clear();
     }
 
     void MainWindow::LockApp(bool autoPromptHello)
     {
-        if (!m_settings.IsSecurityActive()) return;
+        VaultProtection vaultProt = m_vault.InspectVaultProtection();
+        if (!m_settings.IsSecurityActive() && vaultProt == VaultProtection::None) return;
         m_isLocked = true;
         m_unlockBusy = false;
         m_pendingInitialHelloPrompt = autoPromptHello;
 
+        ::Lan2FA::UI::DismissActiveContentDialog();
         WipeLoadedAccounts();
         UpdateTimerState();
         UpdateIdleLockTimer();
@@ -528,8 +559,9 @@ namespace winrt::Lan2FA::implementation
         SearchBox().Visibility(Visibility::Collapsed);
         LockScreenOverlay().Visibility(Visibility::Visible);
 
-        bool hasHello = m_settings.useWindowsHello;
-        bool hasPw = m_settings.HasAppPassword();
+        bool vaultRequiresPassword = (vaultProt == VaultProtection::PasswordOnly);
+        bool hasHello = m_settings.useWindowsHello && !vaultRequiresPassword;
+        bool hasPw = m_settings.HasAppPassword() || vaultRequiresPassword;
         LockHelloButton().Visibility(hasHello ? Visibility::Visible : Visibility::Collapsed);
         LockPasswordPanel().Visibility(hasPw ? Visibility::Visible : Visibility::Collapsed);
         LockPasswordBox().Password(L"");
@@ -563,12 +595,18 @@ namespace winrt::Lan2FA::implementation
         }
     }
 
-    void MainWindow::UnlockApp()
+    void MainWindow::UnlockApp(std::string verifiedAppPassword)
     {
         m_isLocked = false;
         m_unlockBusy = false;
         m_pendingInitialHelloPrompt = false;
+        m_failedUnlockCount = 0;
+        m_unlockLockoutUntil = {};
         RecordUserActivity();
+
+        if (!m_sessionVaultPassword.empty())
+            SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+        m_sessionVaultPassword = std::move(verifiedAppPassword);
 
         LockPasswordBox().Password(L"");
         LockErrorText().Text(L"");
@@ -578,8 +616,27 @@ namespace winrt::Lan2FA::implementation
         NavView().Visibility(Visibility::Visible);
         SearchBox().Visibility(Visibility::Visible);
 
-        m_vault.LoadVaultData(m_accounts, m_tombstones);
-        m_vault.LoadSyncCredentials(m_syncCred);
+        m_vault.LoadVaultData(m_accounts, m_tombstones, m_sessionVaultPassword);
+        m_vault.LoadSyncCredentials(m_syncCred, m_sessionVaultPassword);
+
+        // In AppPassword cloud sync mode, keep the verified password in RAM for the unlocked session only
+        if (!m_sessionVaultPassword.empty() &&
+            m_settings.EffectiveSyncLockMode() == SyncLockMode::AppPassword &&
+            !m_syncCred.HasSyncPassword())
+        {
+            m_syncCred.syncPassword = m_sessionVaultPassword;
+        }
+
+        // Transparently upgrade legacy v1 vault/sync_cred to v2 protection-bound format once unlocked
+        VaultProtection desiredProt = DetermineVaultProtection(m_settings);
+        VaultProtection currentProt = m_vault.InspectVaultProtection();
+        if (desiredProt != currentProt &&
+            (desiredProt != VaultProtection::PasswordOnly || !m_sessionVaultPassword.empty()))
+        {
+            SaveVault();
+            if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
+        }
+
         SyncCloudControls();
         RefreshFilteredAccounts();
         UpdateIdleLockTimer();
@@ -622,7 +679,19 @@ namespace winrt::Lan2FA::implementation
 
     fire_and_forget MainWindow::TryUnlockWithPasswordAsync()
     {
-        if (!m_isLocked || m_unlockBusy || !m_settings.HasAppPassword()) co_return;
+        VaultProtection vaultProt = m_vault.InspectVaultProtection();
+        bool vaultRequiresPassword = (vaultProt == VaultProtection::PasswordOnly);
+        if (!m_isLocked || m_unlockBusy || (!m_settings.HasAppPassword() && !vaultRequiresPassword)) co_return;
+
+        auto now = std::chrono::steady_clock::now();
+        if (now < m_unlockLockoutUntil)
+        {
+            auto rem = std::chrono::duration_cast<std::chrono::seconds>(m_unlockLockoutUntil - now).count() + 1;
+            LockErrorText().Text(hstring(L"密码错误次数过多，请 " + std::to_wstring(rem) + L" 秒后重试"));
+            LockErrorText().Visibility(Visibility::Visible);
+            co_return;
+        }
+
         std::string pw = WideToUtf8(LockPasswordBox().Password());
         if (pw.empty())
         {
@@ -640,25 +709,77 @@ namespace winrt::Lan2FA::implementation
 
         std::string salt = m_settings.passwordSaltHex;
         std::string hash = m_settings.passwordHashHex;
+        uint32_t kdfIter = m_settings.passwordKdfIterations;
+        bool hasHash = m_settings.HasAppPassword();
+        VaultStorage vaultCopy(m_vault.GetStorageDir());
+
+        std::string restoredSalt, restoredHash;
+        bool needRestorePolicy = false;
 
         co_await resume_background();
-        bool ok = SecurityService::VerifyPassword(pw, salt, hash);
-        SecureZeroMemory(pw.data(), pw.size());
+        bool ok = false;
+        if (hasHash)
+        {
+            ok = SecurityService::VerifyPassword(pw, salt, hash, kdfIter);
+        }
+        else if (vaultRequiresPassword)
+        {
+            // Recovery path when settings.json/security.dat were deleted: authenticate directly against v2 encrypted vault!
+            std::vector<OtpAccount> probeAccs;
+            std::vector<DeletedAccountTombstone> probeTombs;
+            ok = vaultCopy.LoadVaultData(probeAccs, probeTombs, pw);
+            for (auto& a : probeAccs) a.ClearSecure();
+            if (ok && SecurityService::HashPassword(pw, restoredSalt, restoredHash, SecurityService::kPbkdf2Iterations))
+                needRestorePolicy = true;
+        }
+
+        // Cross-verify against encrypted v2 PasswordOnly vault if present
+        if (ok && vaultRequiresPassword && hasHash)
+        {
+            std::vector<OtpAccount> probeAccs;
+            std::vector<DeletedAccountTombstone> probeTombs;
+            ok = vaultCopy.LoadVaultData(probeAccs, probeTombs, pw);
+            for (auto& a : probeAccs) a.ClearSecure();
+        }
         co_await wil::resume_foreground(uiDispatcher);
 
         m_unlockBusy = false;
         LockPasswordButton().IsEnabled(true);
 
-        if (!m_isLocked) co_return;
+        if (!m_isLocked)
+        {
+            SecureZeroMemory(pw.data(), pw.size());
+            co_return;
+        }
 
         if (ok)
         {
-            UnlockApp();
+            if (needRestorePolicy)
+            {
+                m_settings.lockEnabled = true;
+                m_settings.useWindowsHello = false;
+                m_settings.passwordSaltHex = std::move(restoredSalt);
+                m_settings.passwordHashHex = std::move(restoredHash);
+                m_settings.passwordKdfIterations = SecurityService::kPbkdf2Iterations;
+                m_vault.SaveSettings(m_settings);
+            }
+            UnlockApp(std::move(pw));
         }
         else
         {
+            SecureZeroMemory(pw.data(), pw.size());
+            m_failedUnlockCount++;
+            int backoff = 0;
+            if (m_failedUnlockCount >= 5)
+            {
+                int shift = std::min(m_failedUnlockCount - 5, 4);
+                backoff = std::min(30, 2 << shift);
+                m_unlockLockoutUntil = std::chrono::steady_clock::now() + std::chrono::seconds(backoff);
+            }
             LockPasswordBox().Password(L"");
-            LockErrorText().Text(L"密码错误");
+            LockErrorText().Text(backoff > 0
+                ? hstring(L"密码错误，请 " + std::to_wstring(backoff) + L" 秒后重试")
+                : L"密码错误");
             LockErrorText().Visibility(Visibility::Visible);
             LockPasswordBox().Focus(FocusState::Programmatic);
         }
@@ -666,7 +787,19 @@ namespace winrt::Lan2FA::implementation
 
     void MainWindow::SaveVault()
     {
-        m_vault.SaveVaultData(m_accounts, m_tombstones);
+        VaultProtection prot = DetermineVaultProtection(m_settings);
+        if (prot == VaultProtection::PasswordOnly && m_sessionVaultPassword.empty())
+        {
+            // Safety guard: never downgrade a PasswordOnly vault silently if session password unavailable
+            return;
+        }
+        m_vault.SaveVaultData(m_accounts, m_tombstones, prot, m_sessionVaultPassword);
+    }
+
+    void MainWindow::SaveSyncCreds()
+    {
+        VaultProtection prot = DetermineVaultProtection(m_settings);
+        m_vault.SaveSyncCredentials(m_syncCred, prot, m_sessionVaultPassword);
     }
 
     void MainWindow::ShowInfo(hstring const& title, hstring const& message, InfoBarSeverity severity)
@@ -1193,6 +1326,14 @@ namespace winrt::Lan2FA::implementation
 
         try
         {
+            // Guard against OOM from huge dropped or selected files (32 MB max)
+            auto props = co_await file.GetBasicPropertiesAsync();
+            if (props.Size() > 32ULL * 1024ULL * 1024ULL)
+            {
+                ShowInfo(L"文件过大", L"备份文件不能超过 32 MB", InfoBarSeverity::Error);
+                co_return;
+            }
+
             auto buf = co_await FileIO::ReadBufferAsync(file);
             std::vector<uint8_t> rawBytes(buf.Length());
             if (!rawBytes.empty())
@@ -1211,7 +1352,7 @@ namespace winrt::Lan2FA::implementation
                 m_dialogOpen = true;
                 std::string decryptedJson;
                 bool ok = co_await ::Lan2FA::UI::ShowDecryptLanpDialogAsync(
-                    RootGrid().XamlRoot(), file.Name(), std::move(rawBytes), decryptedJson);
+                    RootGrid().XamlRoot(), DispatcherQueue(), file.Name(), std::move(rawBytes), decryptedJson);
                 m_dialogOpen = false;
                 if (!ok) co_return;
 
@@ -1269,8 +1410,17 @@ namespace winrt::Lan2FA::implementation
                     ColorManagementMode::DoNotColorManage);
 
                 auto bytes = pixelData.DetachPixelData();
-                int w = static_cast<int>(decoder.OrientedPixelWidth());
-                int h = static_cast<int>(decoder.OrientedPixelHeight());
+                uint32_t uw = decoder.OrientedPixelWidth();
+                uint32_t uh = decoder.OrientedPixelHeight();
+                if (uw == 0 || uh == 0 || uw > 8192 || uh > 8192 ||
+                    static_cast<uint64_t>(uw) * static_cast<uint64_t>(uh) > 33554432ULL ||
+                    bytes.size() < static_cast<size_t>(uw) * static_cast<size_t>(uh) * 4)
+                {
+                    ShowInfo(L"剪贴板图片尺寸异常", L"", InfoBarSeverity::Warning);
+                    co_return;
+                }
+                int w = static_cast<int>(uw);
+                int h = static_cast<int>(uh);
 
                 std::vector<uint8_t> raw(bytes.begin(), bytes.end());
                 co_await resume_background();
@@ -1469,9 +1619,11 @@ namespace winrt::Lan2FA::implementation
         std::string formatted = OtpEngine::FormatCodeForDisplay(raw, acc->isSteam);
         std::string toCopy = m_settings.copyWithoutSpaces ? raw : formatted;
 
-        DataPackage dp;
-        dp.SetText(hstring(Utf8ToWide(toCopy)));
-        Clipboard::SetContent(dp);
+        std::wstring wCopy = Utf8ToWide(toCopy);
+        ::Lan2FA::UI::CopySensitiveTextToClipboard(wCopy, DispatcherQueue(), 30);
+        if (!wCopy.empty()) SecureZeroMemory(wCopy.data(), wCopy.size() * sizeof(wchar_t));
+        if (!raw.empty()) SecureZeroMemory(raw.data(), raw.size());
+        if (!toCopy.empty()) SecureZeroMemory(toCopy.data(), toCopy.size());
 
         if (auto item = FindItemById(id))
         {
@@ -1539,13 +1691,31 @@ namespace winrt::Lan2FA::implementation
     fire_and_forget MainWindow::ShowAccountQr_Click(IInspectable const& sender, RoutedEventArgs const&)
     {
         if (m_dialogOpen) co_return;
-        auto* acc = FindAccountById(GetTagId(sender));
+        std::string id = GetTagId(sender);
+        auto* acc = FindAccountById(id);
         if (!acc) co_return;
-        OtpAccount copy = *acc;
 
         m_dialogOpen = true;
         auto lifetime = get_strong();
-        co_await ::Lan2FA::UI::ShowAccountQrDialogAsync(RootGrid().XamlRoot(), copy);
+        if (m_settings.IsSecurityActive())
+        {
+            bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以查看账户密钥二维码");
+            if (!verified || m_isLocked)
+            {
+                m_dialogOpen = false;
+                co_return;
+            }
+            acc = FindAccountById(id);
+            if (!acc)
+            {
+                m_dialogOpen = false;
+                co_return;
+            }
+        }
+        OtpAccount copy = *acc;
+        co_await ::Lan2FA::UI::ShowAccountQrDialogAsync(RootGrid().XamlRoot(), DispatcherQueue(), copy);
+        copy.ClearSecure();
         m_dialogOpen = false;
     }
 
@@ -1555,10 +1725,26 @@ namespace winrt::Lan2FA::implementation
         std::string id = GetTagId(sender);
         auto* acc = FindAccountById(id);
         if (!acc) co_return;
-        OtpAccount edited = *acc;
 
         m_dialogOpen = true;
         auto lifetime = get_strong();
+        if (m_settings.IsSecurityActive())
+        {
+            bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以编辑账户与密钥");
+            if (!verified || m_isLocked)
+            {
+                m_dialogOpen = false;
+                co_return;
+            }
+            acc = FindAccountById(id);
+            if (!acc)
+            {
+                m_dialogOpen = false;
+                co_return;
+            }
+        }
+        OtpAccount edited = *acc;
         bool saved = co_await ::Lan2FA::UI::ShowManualAccountDialogAsync(RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), edited, true);
         m_dialogOpen = false;
 
@@ -1703,10 +1889,34 @@ namespace winrt::Lan2FA::implementation
         {
             if (m_settings.useWindowsHello || m_settings.HasAppPassword())
             {
-                m_settings.lockEnabled = true;
-                m_vault.SaveSettings(m_settings);
-                lockStateChanged = true;
-                ShowInfo(L"已开启应用锁", L"", InfoBarSeverity::Success);
+                bool proceed = true;
+                // When enabling PasswordOnly protection, verify app password if not cached in session
+                // so we can immediately encrypt vault.dat v2 with the user's password!
+                if (!m_settings.useWindowsHello && m_settings.HasAppPassword() && m_sessionVaultPassword.empty())
+                {
+                    std::string verifiedPw;
+                    proceed = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
+                        RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings,
+                        L"验证应用密码以加密本地密钥库", &verifiedPw, /*forceAppPassword=*/true);
+                    if (proceed && !verifiedPw.empty())
+                    {
+                        m_sessionVaultPassword = verifiedPw;
+                        newAppPw = std::move(verifiedPw);
+                    }
+                    else if (!verifiedPw.empty())
+                    {
+                        SecureZeroMemory(verifiedPw.data(), verifiedPw.size());
+                    }
+                }
+                if (proceed)
+                {
+                    m_settings.lockEnabled = true;
+                    m_vault.SaveSettings(m_settings);
+                    SaveVault();
+                    if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
+                    lockStateChanged = true;
+                    ShowInfo(L"已开启应用锁", L"", InfoBarSeverity::Success);
+                }
             }
             else
             {
@@ -1720,6 +1930,8 @@ namespace winrt::Lan2FA::implementation
                         m_settings.useWindowsHello = true;
                         m_settings.lockEnabled = true;
                         m_vault.SaveSettings(m_settings);
+                        SaveVault();
+                        if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
                         lockStateChanged = true;
                         ShowInfo(L"已开启应用锁", L"Windows Hello 已启用", InfoBarSeverity::Success);
                     }
@@ -1727,14 +1939,22 @@ namespace winrt::Lan2FA::implementation
                 else if (choice == 2)
                 {
                     std::string salt, hash;
+                    uint32_t newKdfIter = SecurityService::kPbkdf2Iterations;
                     bool ok = co_await ::Lan2FA::UI::ShowSetPasswordDialogAsync(
-                        RootGrid().XamlRoot(), false, {}, {}, salt, hash, &newAppPw);
+                        RootGrid().XamlRoot(), DispatcherQueue(), false, {}, {}, m_settings.passwordKdfIterations,
+                        salt, hash, newKdfIter, &newAppPw);
                     if (ok)
                     {
                         m_settings.passwordSaltHex = std::move(salt);
                         m_settings.passwordHashHex = std::move(hash);
+                        m_settings.passwordKdfIterations = newKdfIter;
                         m_settings.lockEnabled = true;
+                        if (!m_sessionVaultPassword.empty())
+                            SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+                        m_sessionVaultPassword = newAppPw;
                         m_vault.SaveSettings(m_settings);
+                        SaveVault();
+                        if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
                         lockStateChanged = true;
                         ShowInfo(L"已开启应用锁", L"应用密码已设置", InfoBarSeverity::Success);
                     }
@@ -1744,11 +1964,18 @@ namespace winrt::Lan2FA::implementation
         else
         {
             bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-                RootGrid().XamlRoot(), GetHwnd(), m_settings, L"验证身份以关闭应用锁");
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以关闭应用锁");
             if (verified)
             {
                 m_settings.lockEnabled = false;
+                if (!m_sessionVaultPassword.empty())
+                {
+                    SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+                    m_sessionVaultPassword.clear();
+                }
                 m_vault.SaveSettings(m_settings);
+                SaveVault();
+                if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
                 lockStateChanged = true;
                 turnedOff = true;
                 ShowInfo(L"已关闭应用锁", L"", InfoBarSeverity::Informational);
@@ -1795,6 +2022,8 @@ namespace winrt::Lan2FA::implementation
                     m_settings.useWindowsHello = true;
                     m_settings.lockEnabled = true;
                     m_vault.SaveSettings(m_settings);
+                    SaveVault();
+                    if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
                     lockStateChanged = true;
                     ShowInfo(L"已启用 Windows Hello", L"", InfoBarSeverity::Success);
                 }
@@ -1805,15 +2034,33 @@ namespace winrt::Lan2FA::implementation
             bool allowed = true;
             if (m_settings.IsSecurityActive())
             {
+                // If an App Password remains active, verify it so we can immediately re-encrypt vault.dat v2 in PasswordOnly mode
+                bool willBecomePwdOnly = m_settings.HasAppPassword();
                 allowed = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-                    RootGrid().XamlRoot(), GetHwnd(), m_settings, L"验证身份以关闭 Windows Hello", &verifiedAppPw);
+                    RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings,
+                    L"验证身份以关闭 Windows Hello", &verifiedAppPw, /*forceAppPassword=*/willBecomePwdOnly);
             }
             if (allowed)
             {
                 m_settings.useWindowsHello = false;
                 if (!m_settings.HasAppPassword())
+                {
                     m_settings.lockEnabled = false;
+                    if (!m_sessionVaultPassword.empty())
+                    {
+                        SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+                        m_sessionVaultPassword.clear();
+                    }
+                }
+                else if (!verifiedAppPw.empty())
+                {
+                    if (!m_sessionVaultPassword.empty())
+                        SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+                    m_sessionVaultPassword = verifiedAppPw;
+                }
                 m_vault.SaveSettings(m_settings);
+                SaveVault();
+                if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
                 lockStateChanged = true;
                 turnedOff = true;
                 ShowInfo(L"已关闭 Windows Hello", L"", InfoBarSeverity::Informational);
@@ -1839,23 +2086,45 @@ namespace winrt::Lan2FA::implementation
         auto lifetime = get_strong();
 
         bool hasExisting = m_settings.HasAppPassword();
+        bool allowed = true;
+        // Security: if Windows Hello lock is already active without a backup password, verify identity before adding one!
+        if (!hasExisting && m_settings.IsSecurityActive())
+        {
+            allowed = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以添加应用密码");
+        }
+
         std::string newSalt, newHash, newAppPw, prevAppPw;
-        bool ok = co_await ::Lan2FA::UI::ShowSetPasswordDialogAsync(
-            RootGrid().XamlRoot(),
-            hasExisting,
-            m_settings.passwordSaltHex,
-            m_settings.passwordHashHex,
-            newSalt,
-            newHash,
-            &newAppPw,
-            &prevAppPw);
+        uint32_t newKdfIter = SecurityService::kPbkdf2Iterations;
+        bool ok = false;
+        if (allowed)
+        {
+            ok = co_await ::Lan2FA::UI::ShowSetPasswordDialogAsync(
+                RootGrid().XamlRoot(),
+                DispatcherQueue(),
+                hasExisting,
+                m_settings.passwordSaltHex,
+                m_settings.passwordHashHex,
+                m_settings.passwordKdfIterations,
+                newSalt,
+                newHash,
+                newKdfIter,
+                &newAppPw,
+                &prevAppPw);
+        }
 
         if (ok)
         {
             m_settings.passwordSaltHex = std::move(newSalt);
             m_settings.passwordHashHex = std::move(newHash);
+            m_settings.passwordKdfIterations = newKdfIter;
             m_settings.lockEnabled = true;
+            if (!m_sessionVaultPassword.empty())
+                SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+            m_sessionVaultPassword = newAppPw;
             m_vault.SaveSettings(m_settings);
+            SaveVault();
+            if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
             ShowInfo(hasExisting ? L"密码已更新" : L"已设置应用密码", L"", InfoBarSeverity::Success);
         }
 
@@ -1883,15 +2152,22 @@ namespace winrt::Lan2FA::implementation
         auto lifetime = get_strong();
 
         bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-            RootGrid().XamlRoot(), GetHwnd(), m_settings, L"验证身份以移除应用密码");
+            RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以移除应用密码");
 
         if (verified)
         {
             m_settings.passwordSaltHex.clear();
             m_settings.passwordHashHex.clear();
+            if (!m_sessionVaultPassword.empty())
+            {
+                SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+                m_sessionVaultPassword.clear();
+            }
             if (!m_settings.useWindowsHello)
                 m_settings.lockEnabled = false;
             m_vault.SaveSettings(m_settings);
+            SaveVault();
+            if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
             ShowInfo(L"已移除应用密码", L"", InfoBarSeverity::Informational);
         }
 
@@ -1934,7 +2210,7 @@ namespace winrt::Lan2FA::implementation
         {
             m_dialogOpen = true;
             bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-                RootGrid().XamlRoot(), GetHwnd(), m_settings, L"验证身份以导出加密备份");
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以导出加密备份");
             m_dialogOpen = false;
             if (!verified) co_return;
         }
@@ -2053,13 +2329,21 @@ namespace winrt::Lan2FA::implementation
             std::wstring sub = L"已连接 · " + label;
             if (!timeStr.empty()) sub += L" · 上次同步 " + timeStr;
             if (effMode == SyncLockMode::SyncPassword)
-                sub += L" · 同步密码保护（Windows Hello）";
+            {
+                sub += L"";
+                SyncStatusTitle().Text(L"云同步已启用");
+            }
             else if (effMode == SyncLockMode::AppPassword)
-                sub += L" · 应用锁密码保护";
+            {
+                sub += L" ";
+                SyncStatusTitle().Text(L"云同步已启用");
+            }
             else
-                sub += L" · 免密加密同步";
+            {
+                sub += L" ";
+                SyncStatusTitle().Text(L"云同步已启用");
+            }
 
-            SyncStatusTitle().Text(L"云同步已启用加密");
             SyncStatusSubtitle().Text(hstring(sub));
         }
         else if (m_oauthWaiting)
@@ -2069,7 +2353,7 @@ namespace winrt::Lan2FA::implementation
         }
         else
         {
-            SyncStatusTitle().Text(L"端到端加密云同步");
+            SyncStatusTitle().Text(localMode != SyncLockMode::None ? L"" : L"云同步");
             if (localMode == SyncLockMode::SyncPassword)
                 SyncStatusSubtitle().Text(L"未连接");
             else if (localMode == SyncLockMode::AppPassword)
@@ -2251,7 +2535,7 @@ namespace winrt::Lan2FA::implementation
         {
             m_settings.syncEnabled = true;
             m_vault.SaveSettings(m_settings);
-            m_vault.SaveSyncCredentials(m_syncCred);
+            SaveSyncCreds();
             SyncCloudControls();
         }
         else
@@ -2329,13 +2613,14 @@ namespace winrt::Lan2FA::implementation
                     bool verifyAgainstLocal = (localLockMode == SyncLockMode::AppPassword) &&
                         (!remoteHasVault || remoteLockMode == SyncLockMode::None);
                     hstring subtitle = verifyAgainstLocal
-                        ? L"已开启应用锁，请输入本机应用锁密码用于加密云同步（本设备仅需输入一次）。"
-                        : L"已在某端开启应用锁，同步前请输入应用锁密码完成验证（本设备仅需输入一次）。";
+                        ? L"已开启应用锁，请输入应用锁密码。"
+                        : L"已在某端开启应用锁，请输入应用锁密码。";
 
                     m_dialogOpen = true;
                     std::string enteredPw;
                     bool pwOk = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                         RootGrid().XamlRoot(),
+                        DispatcherQueue(),
                         false,
                         L"验证应用锁密码",
                         subtitle,
@@ -2343,7 +2628,8 @@ namespace winrt::Lan2FA::implementation
                         enteredPw,
                         L"应用锁密码",
                         verifyAgainstLocal ? m_settings.passwordSaltHex : std::string{},
-                        verifyAgainstLocal ? m_settings.passwordHashHex : std::string{});
+                        verifyAgainstLocal ? m_settings.passwordHashHex : std::string{},
+                        m_settings.passwordKdfIterations);
                     m_dialogOpen = false;
                     if (!pwOk || enteredPw.empty())
                     {
@@ -2377,9 +2663,10 @@ namespace winrt::Lan2FA::implementation
                             std::string existingAppPw;
                             bool appOk = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                                 RootGrid().XamlRoot(),
+                                DispatcherQueue(),
                                 false,
                                 L"验证应用锁密码",
-                                L"云端数据当前由应用锁密码加密，请先输入原应用锁密码解密，随后设置同步密码。",
+                                L"请先输入应用锁密码，然后设置同步密码。",
                                 hstring(errBanner),
                                 existingAppPw,
                                 L"应用锁密码");
@@ -2401,9 +2688,10 @@ namespace winrt::Lan2FA::implementation
                         std::string newSyncPw;
                         bool syncOk = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                             RootGrid().XamlRoot(),
+                            DispatcherQueue(),
                             true,
                             L"设置同步密码",
-                            L"您已启用 Windows Hello 应用锁，请设置独立的同步密码用于跨端加密与验证（本设备仅需验证一次）。",
+                            L"请设置同步密码",
                             L"",
                             newSyncPw,
                             L"同步密码");
@@ -2433,13 +2721,14 @@ namespace winrt::Lan2FA::implementation
 
                         hstring title = creatingNew ? L"设置同步密码" : L"验证同步密码";
                         hstring subtitle = creatingNew
-                            ? L"您已启用 Windows Hello 应用锁，登录云同步需先设置同步密码用于端到端加密与跨端验证（本设备仅需验证一次）。"
-                            : L"已在 Windows 端启用 Windows Hello 应用锁，同步前请输入同步密码完成验证（本设备仅需输入一次）。";
+                            ? L"设置同步密码"
+                            : L"请输入同步密码";
 
                         m_dialogOpen = true;
                         std::string enteredPw;
                         bool pwOk = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                             RootGrid().XamlRoot(),
+                            DispatcherQueue(),
                             creatingNew,
                             title,
                             subtitle,
@@ -2473,6 +2762,7 @@ namespace winrt::Lan2FA::implementation
 
             SyncVaultOptions syncOpts;
             syncOpts.localDeviceLockMode = localLockMode;
+            syncOpts.knownRemoteLockMode = m_settings.RemoteSyncLockMode();
             syncOpts.knownRevision = m_settings.syncLastRevision;
             syncOpts.allowDowngrade = allowDowngrade;
             syncOpts.forcePush = forcePush;
@@ -2537,8 +2827,8 @@ namespace winrt::Lan2FA::implementation
                     SecureZeroMemory(overrideDecryptSecret.data(), overrideDecryptSecret.size());
                     overrideDecryptSecret.clear();
                     errBanner = (remoteLockMode == SyncLockMode::AppPassword)
-                        ? L"原应用锁密码错误，无法解密云端数据，请重新输入"
-                        : L"原同步密码错误，无法解密云端数据，请重新输入";
+                        ? L"密码错误，请重新输入"
+                        : L"密码错误，请重新输入";
                 }
                 else
                 {
@@ -2548,8 +2838,8 @@ namespace winrt::Lan2FA::implementation
                         m_syncCred.syncPassword.clear();
                     }
                     errBanner = (remoteLockMode == SyncLockMode::AppPassword)
-                        ? L"应用锁密码错误，无法解密云端数据，请重新输入"
-                        : L"同步密码错误，无法解密云端数据，请重新输入";
+                        ? L"密码错误，请重新输入"
+                        : L"同步密码错误，请重新输入";
                 }
                 SyncCloudControls();
                 if (silent) { wipeOverrides(); co_return false; }
@@ -2596,14 +2886,14 @@ namespace winrt::Lan2FA::implementation
             }
 
             m_vault.SaveSettings(m_settings);
-            m_vault.SaveSyncCredentials(m_syncCred);
+            SaveSyncCreds();
             SyncCloudControls();
 
             if (!silent)
             {
                 hstring msg = syncRes.localChanged
-                    ? hstring(L"已加密合并 · 共 " + std::to_wstring(m_accounts.size()) + L" 个账户")
-                    : (syncRes.pushedToCloud ? L"已加密上传至云端" : L"已是最新状态");
+                    ? hstring(L"已合并 · 共 " + std::to_wstring(m_accounts.size()) + L" 个账户")
+                    : (syncRes.pushedToCloud ? L"已上传至云端" : L"已是最新状态");
                 ShowInfo(L"云同步完成", msg, InfoBarSeverity::Success);
             }
             co_return true;
@@ -2735,13 +3025,25 @@ namespace winrt::Lan2FA::implementation
             SyncLockMode desiredMode = MaxSyncLockMode(localMode, acctInfo.otherDevicesLockMode);
             if (desiredMode == SyncLockMode::None && acctInfo.lockMode != SyncLockMode::None && !m_syncCred.vaultKey.empty())
             {
-                // No device requires a lock anymore -> re-encrypt with vault_key and switch to passwordless mode!
-                std::string oldDecrypt = m_syncCred.syncPassword;
-                std::string vk = m_syncCred.vaultKey;
+                // Require explicit user confirmation before downgrading cloud vault from zero-knowledge E2EE to server-managed vault_key
+                bool confirmedDowngrade = false;
+                if (!m_dialogOpen)
+                {
+                    m_dialogOpen = true;
+                    confirmedDowngrade = co_await ::Lan2FA::UI::ShowConfirmCloudDowngradeDialogAsync(RootGrid().XamlRoot());
+                    m_dialogOpen = false;
+                }
+                if (confirmedDowngrade)
+                {
+                    std::string oldDecrypt = m_syncCred.syncPassword;
+                    std::string vk = m_syncCred.vaultKey;
+                    wipeLocals();
+                    co_await EnsureSyncPasswordAndSyncAsync(
+                        acctInfo.hasVault, acctInfo.lockMode, false, /*allowDowngrade=*/true,
+                        std::move(oldDecrypt), std::move(vk), /*forcePush=*/true);
+                    co_return;
+                }
                 wipeLocals();
-                co_await EnsureSyncPasswordAndSyncAsync(
-                    acctInfo.hasVault, acctInfo.lockMode, false, /*allowDowngrade=*/true,
-                    std::move(oldDecrypt), std::move(vk), /*forcePush=*/true);
                 co_return;
             }
             if (desiredMode == SyncLockMode::AppPassword && acctInfo.lockMode == SyncLockMode::SyncPassword)
@@ -2753,14 +3055,16 @@ namespace winrt::Lan2FA::implementation
                     m_dialogOpen = true;
                     bool okPw = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                         RootGrid().XamlRoot(),
+                        DispatcherQueue(),
                         false,
                         L"切换为应用锁密码同步",
-                        L"已关闭 Windows Hello，请输入当前应用锁密码以将云端同步切换为应用锁密码保护。",
+                        L"请输入应用锁密码",
                         L"",
                         targetAppPw,
                         L"应用锁密码",
                         m_settings.passwordSaltHex,
-                        m_settings.passwordHashHex);
+                        m_settings.passwordHashHex,
+                        m_settings.passwordKdfIterations);
                     m_dialogOpen = false;
                     if (!okPw) targetAppPw.clear();
                 }
@@ -2835,7 +3139,7 @@ namespace winrt::Lan2FA::implementation
             credCopy.ClearSecure();
         }
 
-        ShowInfo(L"已退出云同步", L"本地加密库与所有验证码保持不变", InfoBarSeverity::Informational);
+        ShowInfo(L"已退出云同步", L"", InfoBarSeverity::Informational);
     }
 
     fire_and_forget MainWindow::ChangeSyncPassword_Click(IInspectable const&, RoutedEventArgs const&)
@@ -2848,7 +3152,7 @@ namespace winrt::Lan2FA::implementation
         {
             m_dialogOpen = true;
             bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-                RootGrid().XamlRoot(), GetHwnd(), m_settings, L"验证身份以修改云同步密码");
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以修改云同步密码");
             m_dialogOpen = false;
             if (!verified) co_return;
         }
@@ -2857,9 +3161,10 @@ namespace winrt::Lan2FA::implementation
         std::string newPw;
         bool ok = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
             RootGrid().XamlRoot(),
+            DispatcherQueue(),
             true,
             L"修改同步密码",
-            L"新密码将立即重新加密并覆盖云端密文，其他已登录设备需重新输入新密码一次。",
+            L"",
             L"",
             newPw,
             L"同步密码");
@@ -2933,9 +3238,9 @@ namespace winrt::Lan2FA::implementation
             m_settings.syncRemoteLockMode = static_cast<int>(SyncLockMode::SyncPassword);
             m_settings.syncRemoteLockRequired = true;
             m_vault.SaveSettings(m_settings);
-            m_vault.SaveSyncCredentials(m_syncCred);
+            SaveSyncCreds();
             SyncCloudControls();
-            ShowInfo(L"同步密码已更新", L"云端数据已使用新密码重新加密", InfoBarSeverity::Success);
+            ShowInfo(L"同步密码已更新", L"", InfoBarSeverity::Success);
         }
         else
         {
@@ -2946,5 +3251,280 @@ namespace winrt::Lan2FA::implementation
             SyncCloudControls();
             ShowInfo(L"修改同步密码失败", hstring(Utf8ToWide(pushRes.errorMessage)), InfoBarSeverity::Error);
         }
+    }
+
+    // ==================== APP UPDATES (MICROSOFT STORE / INSTALLER) ====================
+
+    void MainWindow::SyncUpdateControls()
+    {
+        bool isStore = UpdateService::IsPackagedStoreApp();
+        std::wstring verW = Utf8ToWide(UpdateService::GetCurrentVersionString());
+
+        AppVersionTitleText().Text(hstring(L"Lan2FA v" + verW));
+        OpenStoreButton().Visibility(isStore ? Visibility::Visible : Visibility::Collapsed);
+        CheckUpdateButton().IsEnabled(!m_updateBusy);
+        CheckUpdateButton().Content(box_value(m_updateBusy ? L"检查中..." : L"检查更新"));
+
+        if (!m_updateBusy)
+        {
+            UpdateStatusSubtitleText().Text(
+                isStore
+                    ? L"Microsoft Store 版本 · 通过 Microsoft Store 获取更新"
+                    : L"安装包版本 · 通过 GitHub Releases 获取更新");
+        }
+    }
+
+    void MainWindow::OpenStorePage_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        UpdateService::OpenMicrosoftStorePage();
+    }
+
+    fire_and_forget MainWindow::CheckUpdate_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        co_await CheckForUpdatesAsync(false);
+    }
+
+    Windows::Foundation::IAsyncAction MainWindow::CheckForUpdatesAsync(bool silent)
+    {
+        if (m_updateBusy) co_return;
+        if (!silent && m_dialogOpen) co_return;
+
+        auto lifetime = get_strong();
+        auto uiDispatcher = DispatcherQueue();
+        m_updateBusy = true;
+        if (!silent)
+        {
+            CheckUpdateButton().IsEnabled(false);
+            CheckUpdateButton().Content(box_value(L"检查中..."));
+            UpdateStatusSubtitleText().Text(L"正在检查更新...");
+        }
+
+        const bool isStore = UpdateService::IsPackagedStoreApp();
+
+        if (isStore)
+        {
+            bool storeApiHandled = false;
+            try
+            {
+                using winrt::Windows::Services::Store::StoreContext;
+                using winrt::Windows::Services::Store::StorePackageUpdate;
+                using winrt::Windows::Services::Store::StorePackageUpdateState;
+
+                auto storeCtx = StoreContext::GetDefault();
+                if (HWND hwnd = GetHwnd())
+                {
+                    if (auto initWin = storeCtx.try_as<::IInitializeWithWindow>())
+                        initWin->Initialize(hwnd);
+                }
+
+                auto updates = co_await storeCtx.GetAppAndOptionalStorePackageUpdatesAsync();
+                storeApiHandled = true;
+
+                if (updates && updates.Size() > 0)
+                {
+                    UpdateStatusSubtitleText().Text(L"发现 Microsoft Store 新版本");
+                    if (silent)
+                    {
+                        m_updateBusy = false;
+                        CheckUpdateButton().IsEnabled(true);
+                        CheckUpdateButton().Content(box_value(L"检查更新"));
+                        ShowInfo(L"发现新版本", L"Microsoft Store 有可用更新，可在「设置 → 更新与关于」立即更新", InfoBarSeverity::Informational);
+                        co_return;
+                    }
+
+                    m_dialogOpen = true;
+                    int choice = co_await ::Lan2FA::UI::ShowUpdateAvailableDialogAsync(
+                        RootGrid().XamlRoot(),
+                        L"发现 Microsoft Store 新版本",
+                        L"检测到可用的 Microsoft Store 更新，可直接下载并安装，或前往 Microsoft Store 查看详情。",
+                        L"",
+                        L"立即更新",
+                        L"打开 Microsoft Store");
+                    m_dialogOpen = false;
+
+                    if (choice == 1)
+                    {
+                        UpdateStatusSubtitleText().Text(L"正在通过 Microsoft Store 下载并安装更新...");
+                        auto dlRes = co_await storeCtx.RequestDownloadAndInstallStorePackageUpdatesAsync(updates);
+                        if (dlRes.OverallState() == StorePackageUpdateState::Completed)
+                        {
+                            ShowInfo(L"更新已完成", L"请重启 Lan2FA 以应用新版本", InfoBarSeverity::Success);
+                        }
+                        else if (dlRes.OverallState() == StorePackageUpdateState::Canceled)
+                        {
+                            ShowInfo(L"已取消更新", L"", InfoBarSeverity::Informational);
+                        }
+                        else
+                        {
+                            ShowInfo(L"未能自动完成更新", L"正在为您打开 Microsoft Store 页面", InfoBarSeverity::Warning);
+                            UpdateService::OpenMicrosoftStorePage();
+                        }
+                    }
+                    else if (choice == 2)
+                    {
+                        UpdateService::OpenMicrosoftStorePage();
+                    }
+                }
+                else
+                {
+                    if (!silent)
+                        ShowInfo(L"已是最新版本", L"当前已为 Microsoft Store 最新版本", InfoBarSeverity::Success);
+                }
+            }
+            catch (...)
+            {
+                storeApiHandled = false;
+            }
+
+            if (storeApiHandled)
+            {
+                m_updateBusy = false;
+                SyncUpdateControls();
+                co_return;
+            }
+
+            // Fallback for sideloaded MSIX when StoreContext is unavailable: check version & direct to Microsoft Store
+            if (silent)
+            {
+                m_updateBusy = false;
+                SyncUpdateControls();
+                co_return;
+            }
+
+            UpdateReleaseInfo ghInfo;
+            co_await resume_background();
+            ghInfo = UpdateService::CheckGitHubRelease();
+            co_await wil::resume_foreground(uiDispatcher);
+
+            m_updateBusy = false;
+            SyncUpdateControls();
+
+            if (ghInfo.status == UpdateCheckStatus::UpdateAvailable)
+            {
+                m_dialogOpen = true;
+                int choice = co_await ::Lan2FA::UI::ShowUpdateAvailableDialogAsync(
+                    RootGrid().XamlRoot(),
+                    hstring(L"发现新版本 v" + Utf8ToWide(ghInfo.latestVersion)),
+                    hstring(L"当前版本 v" + Utf8ToWide(ghInfo.currentVersion) + L" → 最新版本 v" + Utf8ToWide(ghInfo.latestVersion) + L"\n商店版请前往 Microsoft Store 获取更新。"),
+                    hstring(Utf8ToWide(ghInfo.releaseNotes)),
+                    L"前往 Microsoft Store 更新",
+                    L"");
+                m_dialogOpen = false;
+                if (choice == 1)
+                    UpdateService::OpenMicrosoftStorePage();
+            }
+            else if (ghInfo.status == UpdateCheckStatus::UpToDate)
+            {
+                ShowInfo(L"已是最新版本", hstring(L"当前版本 v" + Utf8ToWide(ghInfo.currentVersion)), InfoBarSeverity::Success);
+            }
+            else
+            {
+                ShowInfo(L"无法自动检查商店更新", L"可点击「Microsoft Store」手动查看更新", InfoBarSeverity::Informational);
+            }
+            co_return;
+        }
+
+        // Unpackaged (Inno Setup / Portable) channel -> check GitHub Releases over HTTPS
+        UpdateReleaseInfo info;
+        co_await resume_background();
+        info = UpdateService::CheckGitHubRelease();
+        co_await wil::resume_foreground(uiDispatcher);
+
+        if (info.status == UpdateCheckStatus::UpToDate)
+        {
+            m_updateBusy = false;
+            SyncUpdateControls();
+            if (!silent)
+                ShowInfo(L"已是最新版本", hstring(L"当前版本 v" + Utf8ToWide(info.currentVersion)), InfoBarSeverity::Success);
+            co_return;
+        }
+
+        if (info.status != UpdateCheckStatus::UpdateAvailable)
+        {
+            m_updateBusy = false;
+            SyncUpdateControls();
+            if (!silent)
+                ShowInfo(L"检查更新失败", hstring(Utf8ToWide(info.errorMessage)), InfoBarSeverity::Warning);
+            co_return;
+        }
+
+        std::wstring latestW = Utf8ToWide(info.latestVersion);
+        std::wstring currentW = Utf8ToWide(info.currentVersion);
+        UpdateStatusSubtitleText().Text(hstring(L"发现新版本 v" + latestW + L"（当前 v" + currentW + L"）"));
+
+        if (silent)
+        {
+            m_updateBusy = false;
+            CheckUpdateButton().IsEnabled(true);
+            CheckUpdateButton().Content(box_value(L"检查更新"));
+            ShowInfo(hstring(L"发现新版本 v" + latestW), L"可在「设置 → 更新与关于」下载并安装", InfoBarSeverity::Informational);
+            co_return;
+        }
+
+        m_dialogOpen = true;
+        bool hasExe = !info.installerDownloadUrl.empty();
+        int choice = co_await ::Lan2FA::UI::ShowUpdateAvailableDialogAsync(
+            RootGrid().XamlRoot(),
+            hstring(L"发现新版本 v" + latestW),
+            hstring(L"当前版本 v" + currentW + L" → 最新版本 v" + latestW),
+            hstring(Utf8ToWide(info.releaseNotes)),
+            hasExe ? L"下载并安装" : L"",
+            L"打开发布页");
+        m_dialogOpen = false;
+
+        if (choice == 2)
+        {
+            std::wstring url = info.releasePageUrl.empty()
+                ? std::wstring(AppVersion::kGitHubReleasesPageUrl)
+                : Utf8ToWide(info.releasePageUrl);
+            UpdateService::OpenExternalUrl(url);
+            m_updateBusy = false;
+            SyncUpdateControls();
+            co_return;
+        }
+
+        if (choice == 1 && hasExe)
+        {
+            CheckUpdateButton().Content(box_value(L"下载中..."));
+            UpdateStatusSubtitleText().Text(hstring(L"正在下载 v" + latestW + L" 安装程序..."));
+
+            auto weakThis = get_weak();
+            UpdateDownloadResult dlRes;
+            co_await resume_background();
+            dlRes = UpdateService::DownloadInstaller(info, [weakThis, uiDispatcher, latestW](int64_t done, int64_t total) {
+                if (total <= 0) return;
+                int pct = static_cast<int>(std::clamp<int64_t>((done * 100) / total, 0, 100));
+                uiDispatcher.TryEnqueue([weakThis, pct, latestW]() {
+                    if (auto self = weakThis.get())
+                    {
+                        self->UpdateStatusSubtitleText().Text(
+                            hstring(L"正在下载 v" + latestW + L" 安装程序 (" + std::to_wstring(pct) + L"%)..."));
+                    }
+                });
+            });
+            co_await wil::resume_foreground(uiDispatcher);
+
+            m_updateBusy = false;
+            SyncUpdateControls();
+
+            if (!dlRes.ok)
+            {
+                ShowInfo(L"下载更新失败", hstring(Utf8ToWide(dlRes.errorMessage)), InfoBarSeverity::Error);
+                co_return;
+            }
+
+            if (UpdateService::LaunchInstaller(dlRes.localFilePath))
+            {
+                ShowInfo(L"已启动更新安装程序", dlRes.checksumVerified ? L"已完成 SHA-256 校验，请按向导完成更新" : L"请按向导完成更新", InfoBarSeverity::Success);
+            }
+            else
+            {
+                ShowInfo(L"无法启动安装程序", L"请手动前往 GitHub Releases 下载安装", InfoBarSeverity::Error);
+            }
+            co_return;
+        }
+
+        m_updateBusy = false;
+        SyncUpdateControls();
     }
 }

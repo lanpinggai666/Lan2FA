@@ -34,6 +34,10 @@ jobs:
       - name: Resolve version & build metadata
         id: meta
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $tag = $env:GITHUB_REF_NAME
@@ -41,12 +45,19 @@ jobs:
             $publish = 'true'
             $prerelease = ($ver -match '-').ToString().ToLower()
           } else {
-            $ver = "${{ inputs.version }}" -replace '^v', ''
+            $ver = ($env:INPUT_VERSION) -replace '^v', ''
             $tag = "v$ver"
-            $publish = "${{ inputs.publish_release }}".ToLower()
+            $publish = ($env:INPUT_PUBLISH_RELEASE).ToLower()
             if ([string]::IsNullOrWhiteSpace($publish)) { $publish = 'true' }
-            $prerelease = "${{ inputs.prerelease }}".ToLower()
+            $prerelease = ($env:INPUT_PRERELEASE).ToLower()
           }
+
+          # Strict SemVer validation to prevent injection across downstream build/packaging steps
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release version format: $ver"
+          }
+          if ($publish -notin @('true', 'false')) { $publish = 'true' }
+          if ($prerelease -notin @('true', 'false')) { $prerelease = 'false' }
 
           # Normalize MSIX 4-part numeric version: Major.Minor.Patch.0
           $cleanNums = ($ver -split '-')[0]
@@ -105,19 +116,32 @@ jobs:
 
       - name: Restore NuGet packages
         shell: pwsh
+        env:
+          SDK_VERSION: ${{ steps.env.outputs.sdk_version }}
         run: |
           msbuild Lan2FA\Lan2FA.vcxproj `
             /t:Restore `
             /p:Configuration=Release `
             /p:Platform=x64 `
-            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /p:WindowsTargetPlatformVersion="$env:SDK_VERSION" `
             /m /v:minimal
 
       # ========================================================================
       # 1. Build Self-Contained Unpackaged Release (for Inno Setup & Portable ZIP)
       # ========================================================================
+      - name: Stamp AppVersion.h with release version
+        shell: pwsh
+        run: |
+          $verFile = Join-Path $PWD 'Lan2FA\Core\AppVersion.h'
+          $content = Get-Content $verFile -Raw -Encoding UTF8
+          $content = $content -replace 'kVersion\s*=\s*"[^"]*"', ('kVersion = "' + '${{ steps.meta.outputs.version }}' + '"')
+          [System.IO.File]::WriteAllText($verFile, $content, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Stamped AppVersion.h -> ${{ steps.meta.outputs.version }}"
+
       - name: Build Self-Contained Unpackaged Release (x64)
         shell: pwsh
+        env:
+          SDK_VERSION: ${{ steps.env.outputs.sdk_version }}
         run: |
           msbuild Lan2FA\Lan2FA.vcxproj `
             /t:Build `
@@ -126,11 +150,13 @@ jobs:
             /p:WindowsPackageType=None `
             /p:AppxPackage=false `
             /p:WindowsAppSDKSelfContained=true `
-            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /p:WindowsTargetPlatformVersion="$env:SDK_VERSION" `
             /m /v:minimal
 
       - name: Stage trimmed self-contained app & bundle MSVC CRT
         shell: pwsh
+        env:
+          CRT_DIR: ${{ steps.env.outputs.crt_dir }}
         run: |
           $srcDir = Join-Path $PWD 'Lan2FA\x64\Release\Lan2FA'
           $stageDir = Join-Path $PWD 'dist\unpackaged'
@@ -152,7 +178,7 @@ jobs:
           Remove-Item (Join-Path $stageDir 'Microsoft.UI.Xaml\Assets\map.html') -Force -EA SilentlyContinue
 
           # Bundle app-local x64 MSVC CRT DLLs so installer works on fresh Windows PCs
-          $crtDir = '${{ steps.env.outputs.crt_dir }}'
+          $crtDir = $env:CRT_DIR
           if ($crtDir -and (Test-Path $crtDir)) {
             Copy-Item (Join-Path $crtDir '*.dll') -Destination $stageDir -Force
           }
@@ -175,11 +201,13 @@ jobs:
         env:
           MSIX_CERT_BASE64: ${{ secrets.MSIX_CERT_BASE64 }}
           MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $certDir = Join-Path $env:RUNNER_TEMP 'lan2fa-cert'
           New-Item -ItemType Directory -Force -Path $certDir | Out-Null
           $pfxPath = Join-Path $certDir 'signing.pfx'
-          $cerPath = Join-Path $PWD "dist\Lan2FA-${{ steps.meta.outputs.version }}-SelfSigned.cer"
+          $ephemeralPwdPath = Join-Path $certDir 'ephemeral.pwd'
+          $cerPath = Join-Path $PWD "dist\Lan2FA-$($env:APP_VERSION)-SelfSigned.cer"
 
           if (-not [string]::IsNullOrWhiteSpace($env:MSIX_CERT_BASE64)) {
             Write-Host "Using code-signing certificate from GitHub Secrets (MSIX_CERT_BASE64)."
@@ -191,11 +219,11 @@ jobs:
             )
             $publisher = $certObj.Subject
             $isSelfSigned = 'false'
-            $pfxPassword = $env:MSIX_CERT_PASSWORD
           } else {
             Write-Host "MSIX_CERT_BASE64 secret not set -> generating self-signed certificate for MSIX."
             $publisher = 'CN=554B4932-622C-4FAA-BEA7-67085BA890E8'
             $pfxPassword = [guid]::NewGuid().ToString('N')
+            Write-Host "::add-mask::$pfxPassword"
             $secPw = ConvertTo-SecureString -String $pfxPassword -Force -AsPlainText
             $certObj = New-SelfSignedCertificate `
               -Type Custom `
@@ -208,12 +236,13 @@ jobs:
             Export-PfxCertificate -Cert $certObj -FilePath $pfxPath -Password $secPw | Out-Null
             Export-Certificate -Cert $certObj -FilePath $cerPath | Out-Null
             Remove-Item "Cert:\CurrentUser\My\$($certObj.Thumbprint)" -Force
+            [System.IO.File]::WriteAllText($ephemeralPwdPath, $pfxPassword, [System.Text.UTF8Encoding]::new($false))
             $isSelfSigned = 'true'
           }
 
-          Write-Host "::add-mask::$pfxPassword"
+          # Never write real signing secret passwords into GITHUB_OUTPUT
           "pfx_path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "pfx_password=$pfxPassword" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ephemeral_pwd_path=$ephemeralPwdPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "publisher=$publisher" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "is_self_signed=$isSelfSigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "cer_path=$cerPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -226,9 +255,11 @@ jobs:
         shell: pwsh
         env:
           PFX_PATH: ${{ steps.cert.outputs.pfx_path }}
-          PFX_PASSWORD: ${{ steps.cert.outputs.pfx_password }}
+          MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
           IS_SELF_SIGNED: ${{ steps.cert.outputs.is_self_signed }}
           SDK_BIN: ${{ steps.env.outputs.sdk_bin }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          MSIX_VERSION: ${{ steps.meta.outputs.msix_version }}
         run: |
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -241,20 +272,30 @@ jobs:
             $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           }
 
-          # Fetch Simplified Chinese language file for Inno Setup if not bundled
+          # Fetch Simplified Chinese language file only if not already present, and validate it contains
+          # ONLY safe language sections (rejecting Inno Setup preprocessor directives / executable sections).
           $islTarget = Join-Path $PWD 'packaging\inno\ChineseSimplified.isl'
           if (-not (Test-Path $islTarget)) {
             try {
               Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl' -OutFile $islTarget -TimeoutSec 20
-              Write-Host "Downloaded ChineseSimplified.isl"
+              $islLines = Get-Content $islTarget -Encoding UTF8
+              $unsafeLine = $islLines | Where-Object {
+                $_ -match '^\s*#' -or
+                ($_ -match '^\s*\[(.+)\]\s*$' -and $Matches[1] -notin @('LangOptions', 'Messages', 'CustomMessages'))
+              } | Select-Object -First 1
+              if ($unsafeLine) {
+                Remove-Item $islTarget -Force -EA SilentlyContinue
+                throw "Rejected ChineseSimplified.isl containing unexpected directive/section: $unsafeLine"
+              }
+              Write-Host "Downloaded and validated ChineseSimplified.isl"
             } catch {
               Remove-Item $islTarget -Force -EA SilentlyContinue
-              Write-Warning "Could not download ChineseSimplified.isl, falling back to English installer UI."
+              Write-Warning "Could not fetch/validate ChineseSimplified.isl ($($_.Exception.Message)), falling back to built-in/English installer UI."
             }
           }
 
-          $ver = '${{ steps.meta.outputs.version }}'
-          $msixVer = '${{ steps.meta.outputs.msix_version }}'
+          $ver = $env:APP_VERSION
+          $msixVer = $env:MSIX_VERSION
           $outName = "Lan2FA-Setup-$ver-x64"
           & $iscc `
             "/DAppVersion=$ver" `
@@ -267,7 +308,7 @@ jobs:
           $setupExe = Join-Path $PWD "dist\$outName.exe"
           if ($env:IS_SELF_SIGNED -eq 'false') {
             $signtool = Join-Path $env:SDK_BIN 'signtool.exe'
-            & $signtool sign /fd SHA256 /f $env:PFX_PATH /p $env:PFX_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $setupExe
+            & $signtool sign /fd SHA256 /f $env:PFX_PATH /p $env:MSIX_CERT_PASSWORD /tr https://timestamp.digicert.com /td SHA256 $setupExe
             if ($LASTEXITCODE -ne 0) { throw "signtool failed for Inno Setup EXE" }
           }
 
@@ -282,16 +323,21 @@ jobs:
       # ========================================================================
       - name: Patch Package.appxmanifest Version & Publisher
         shell: pwsh
+        env:
+          MSIX_VERSION: ${{ steps.meta.outputs.msix_version }}
+          CERT_PUBLISHER: ${{ steps.cert.outputs.publisher }}
         run: |
           $manifestPath = Join-Path $PWD 'Lan2FA\Package.appxmanifest'
           [xml]$xml = Get-Content $manifestPath -Raw -Encoding UTF8
-          $xml.Package.Identity.Version = '${{ steps.meta.outputs.msix_version }}'
-          $xml.Package.Identity.Publisher = '${{ steps.cert.outputs.publisher }}'
+          $xml.Package.Identity.Version = $env:MSIX_VERSION
+          $xml.Package.Identity.Publisher = $env:CERT_PUBLISHER
           $xml.Save($manifestPath)
           Write-Host "Updated Package.appxmanifest -> Version=$($xml.Package.Identity.Version), Publisher=$($xml.Package.Identity.Publisher)"
 
       - name: Build Framework-Dependent MSIX Package (x64)
         shell: pwsh
+        env:
+          SDK_VERSION: ${{ steps.env.outputs.sdk_version }}
         run: |
           $appxOutDir = Join-Path $PWD 'dist\msix-out\'
           New-Item -ItemType Directory -Force -Path $appxOutDir | Out-Null
@@ -304,7 +350,7 @@ jobs:
             /p:WindowsPackageType=MSIX `
             /p:AppxPackage=true `
             /p:WindowsAppSDKSelfContained=false `
-            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /p:WindowsTargetPlatformVersion="$env:SDK_VERSION" `
             /v:minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -320,7 +366,7 @@ jobs:
             /p:AppxPackageSigningEnabled=false `
             /p:UapAppxPackageBuildMode=SideloadOnly `
             /p:AppxPackageDir=..\dist\msix-out\ `
-            /p:WindowsTargetPlatformVersion=${{ steps.env.outputs.sdk_version }} `
+            /p:WindowsTargetPlatformVersion="$env:SDK_VERSION" `
             /m /v:minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -328,11 +374,13 @@ jobs:
         shell: pwsh
         env:
           PFX_PATH: ${{ steps.cert.outputs.pfx_path }}
-          PFX_PASSWORD: ${{ steps.cert.outputs.pfx_password }}
+          EPHEMERAL_PWD_PATH: ${{ steps.cert.outputs.ephemeral_pwd_path }}
+          MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
           IS_SELF_SIGNED: ${{ steps.cert.outputs.is_self_signed }}
           SDK_BIN: ${{ steps.env.outputs.sdk_bin }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $ver = '${{ steps.meta.outputs.version }}'
+          $ver = $env:APP_VERSION
           $builtMsix = Get-ChildItem (Join-Path $PWD 'dist\msix-out') -Recurse -Filter '*.msix' | Select-Object -First 1
           if (-not $builtMsix) {
             $builtMsix = Get-ChildItem (Join-Path $PWD 'Lan2FA\AppPackages') -Recurse -Filter '*.msix' -EA SilentlyContinue | Select-Object -First 1
@@ -342,14 +390,23 @@ jobs:
           $finalMsix = Join-Path $PWD "dist\Lan2FA-$ver-x64.msix"
           Copy-Item $builtMsix.FullName -Destination $finalMsix -Force
 
+          $pfxPassword = if ($env:IS_SELF_SIGNED -eq 'false') {
+            $env:MSIX_CERT_PASSWORD
+          } else {
+            Get-Content $env:EPHEMERAL_PWD_PATH -Raw
+          }
+
           $signtool = Join-Path $env:SDK_BIN 'signtool.exe'
-          $signArgs = @('sign', '/fd', 'SHA256', '/f', $env:PFX_PATH, '/p', $env:PFX_PASSWORD)
+          $signArgs = @('sign', '/fd', 'SHA256', '/f', $env:PFX_PATH, '/p', $pfxPassword)
           if ($env:IS_SELF_SIGNED -eq 'false') {
-            $signArgs += @('/tr', 'http://timestamp.digicert.com', '/td', 'SHA256')
+            $signArgs += @('/tr', 'https://timestamp.digicert.com', '/td', 'SHA256')
           }
           $signArgs += $finalMsix
           & $signtool @signArgs
           if ($LASTEXITCODE -ne 0) { throw "signtool failed for MSIX package" }
+
+          # Clean temporary certificate material immediately after signing
+          Remove-Item (Split-Path $env:PFX_PATH -Parent) -Recurse -Force -EA SilentlyContinue
 
           Write-Host "Signed MSIX: $finalMsix ($((Get-Item $finalMsix).Length) bytes)"
 
@@ -386,15 +443,18 @@ jobs:
         if: steps.meta.outputs.publish == 'true'
         id: notes
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $src = Join-Path $PWD 'release.md'
           $dst = Join-Path $env:RUNNER_TEMP 'release_notes.md'
           if (Test-Path $src) {
             $content = Get-Content $src -Raw -Encoding UTF8
-            $content = $content.Replace('{{VERSION}}', '${{ steps.meta.outputs.version }}').Replace('{{TAG}}', '${{ steps.meta.outputs.tag }}')
+            $content = $content.Replace('{{VERSION}}', $env:APP_VERSION).Replace('{{TAG}}', $env:APP_TAG)
             [System.IO.File]::WriteAllText($dst, $content, [System.Text.UTF8Encoding]::new($false))
           } else {
-            [System.IO.File]::WriteAllText($dst, "Lan2FA ${{ steps.meta.outputs.tag }}", [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText($dst, "Lan2FA $($env:APP_TAG)", [System.Text.UTF8Encoding]::new($false))
           }
           "path=$dst" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 

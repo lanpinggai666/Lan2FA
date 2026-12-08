@@ -15,6 +15,7 @@ namespace winrt::Lan2FA::implementation
     struct MainWindow : MainWindowT<MainWindow>
     {
         MainWindow();
+        ~MainWindow();
 
         Windows::Foundation::Collections::IObservableVector<Lan2FA::AccountItem> DisplayedAccounts() const
         {
@@ -74,6 +75,8 @@ namespace winrt::Lan2FA::implementation
         void LockPasswordUnlock_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         void LockPasswordBox_KeyDown(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& e);
         fire_and_forget ExportLanp_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
+        fire_and_forget CheckUpdate_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
+        void OpenStorePage_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
 
         // Cloud Sync (E2EE)
         fire_and_forget SyncConnect_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
@@ -98,18 +101,21 @@ namespace winrt::Lan2FA::implementation
         void SyncSettingsControls();
         void SyncSecurityControls();
         void SyncCloudControls();
+        void SyncUpdateControls();
+        Windows::Foundation::IAsyncAction CheckForUpdatesAsync(bool silent);
         void SetDragOverlayVisible(bool visible);
         void UpdateTimerState();
         void UpdateIdleLockTimer();
         void RecordUserActivity();
         void WipeLoadedAccounts();
         void LockApp(bool autoPromptHello);
-        void UnlockApp();
+        void UnlockApp(std::string verifiedAppPassword = {});
         fire_and_forget TryUnlockWithWindowsHelloAsync();
         fire_and_forget TryUnlockWithPasswordAsync();
         void RefreshFilteredAccounts();
         void TickVisibleAccounts();
         void SaveVault();
+        void SaveSyncCreds();
         void ShowInfo(hstring const& title, hstring const& message, Microsoft::UI::Xaml::Controls::InfoBarSeverity severity);
 
         ::Lan2FA::Core::OtpAccount* FindAccountById(std::string const& id);
@@ -144,6 +150,9 @@ namespace winrt::Lan2FA::implementation
         ::Lan2FA::Core::VaultStorage m_vault;
         ::Lan2FA::Core::AppSettings m_settings{};
         ::Lan2FA::Core::SyncCredentials m_syncCred{};
+        std::string m_sessionVaultPassword; // In-memory only for PasswordOnly vault v2; wiped on lock/close
+        int m_failedUnlockCount{ 0 };
+        std::chrono::steady_clock::time_point m_unlockLockoutUntil{};
         std::vector<::Lan2FA::Core::OtpAccount> m_accounts;
         std::vector<::Lan2FA::Core::DeletedAccountTombstone> m_tombstones;
         std::unordered_map<std::string, com_ptr<implementation::AccountItem>> m_itemPool;
@@ -164,6 +173,8 @@ namespace winrt::Lan2FA::implementation
         bool m_securityBusy{ false };
         bool m_syncBusy{ false };
         bool m_oauthWaiting{ false };
+        bool m_updateBusy{ false };
+        bool m_startupUpdateChecked{ false };
         std::shared_ptr<std::atomic<bool>> m_oauthCancelFlag;
         bool m_pendingInitialHelloPrompt{ false };
         std::chrono::steady_clock::time_point m_lastActivityTime{ std::chrono::steady_clock::now() };
