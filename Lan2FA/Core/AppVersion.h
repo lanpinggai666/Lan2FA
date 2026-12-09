@@ -4,7 +4,7 @@
 namespace Lan2FA::Core::AppVersion
 {
     // Automatically updated by .github/workflows/release.yml during Release builds
-    inline constexpr std::string_view kVersion = "1.0.0";
+    inline constexpr std::string_view kVersion = "1.1.0";
 
     // Microsoft Store product identifiers (Lan2FA on Microsoft Store)
     inline constexpr std::string_view kStoreProductId = "9N9XC01Q37HX";

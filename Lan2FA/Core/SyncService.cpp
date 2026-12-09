@@ -439,6 +439,35 @@ namespace Lan2FA::Core
                 diff = static_cast<uint8_t>(diff | (static_cast<uint8_t>(a[i]) ^ static_cast<uint8_t>(b[i])));
             return diff == 0;
         }
+
+        void ClearRevokedAuthTokens(SyncAuthMode authMode, SyncCredentials& cred, bool& outCredUpdated)
+        {
+            if (!cred.accessToken.empty())
+            {
+                WipeString(cred.accessToken);
+                outCredUpdated = true;
+            }
+            if (!cred.refreshToken.empty())
+            {
+                WipeString(cred.refreshToken);
+                outCredUpdated = true;
+            }
+            if (cred.tokenExpiresAt != 0)
+            {
+                cred.tokenExpiresAt = 0;
+                outCredUpdated = true;
+            }
+            if (!cred.vaultKey.empty())
+            {
+                WipeString(cred.vaultKey);
+                outCredUpdated = true;
+            }
+            if (authMode == SyncAuthMode::ApiKey && !cred.apiKey.empty())
+            {
+                WipeString(cred.apiKey);
+                outCredUpdated = true;
+            }
+        }
     }
 
     SyncAccountInfo::~SyncAccountInfo()
@@ -550,6 +579,45 @@ namespace Lan2FA::Core
             return NormalizeAndValidateServerUrl(SyncConfig::kOfficialServerBaseUrl, outBaseUrl, outError);
         }
         return NormalizeAndValidateServerUrl(settings.syncServerUrl, outBaseUrl, outError);
+    }
+
+    bool SyncService::BuildForgetUrl(std::string_view serverBaseUrl, std::string_view focus, std::string& outUrl, std::string& outError)
+    {
+        outUrl.clear();
+        std::string normUrl;
+        if (!NormalizeAndValidateServerUrl(serverBaseUrl, normUrl, outError))
+            return false;
+
+        std::string safeFocus = (focus == "account") ? "account" : "sync";
+        outUrl = normUrl + std::string(SyncConfig::kForgetPath) + "?focus=" + safeFocus;
+        return true;
+    }
+
+    bool SyncService::OpenServerForgetPage(std::string_view serverBaseUrl, std::string_view focus, std::string& outError)
+    {
+        std::string forgetUrl;
+        if (!BuildForgetUrl(serverBaseUrl, focus, forgetUrl, outError))
+            return false;
+        std::wstring wUrl = Utf8ToWide(forgetUrl);
+        HINSTANCE h = ShellExecuteW(nullptr, L"open", wUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(h) <= 32)
+        {
+            outError = "无法启动系统默认浏览器";
+            return false;
+        }
+        return true;
+    }
+
+    bool SyncService::ShouldApplyGlobalLockReset(
+        SyncLockMode remoteLockMode,
+        int64_t remoteLockResetAt,
+        int64_t lastHandledResetAt,
+        int64_t localLockSetAt)
+    {
+        return remoteLockMode == SyncLockMode::None &&
+               remoteLockResetAt > 0 &&
+               remoteLockResetAt > lastHandledResetAt &&
+               remoteLockResetAt >= localLockSetAt;
     }
 
     std::string SyncService::ComputeSha256Hex(const uint8_t* data, size_t size)
@@ -1084,19 +1152,25 @@ namespace Lan2FA::Core
             res.accountInfo.lockRequired = (res.accountInfo.lockMode != SyncLockMode::None);
             res.accountInfo.hasVault = jr.GetBool("has_vault", false);
             res.accountInfo.revision = jr.GetInt("revision", 0);
+            res.accountInfo.lockResetAt = std::max<int64_t>(0, jr.GetInt("lock_reset_at", 0));
             res.accountInfo.vaultKey = jr.GetString("vault_key");
             if (!res.accountInfo.vaultKey.empty())
                 res.credentials.vaultKey = res.accountInfo.vaultKey;
             if (!res.accountInfo.email.empty())
                 res.accountInfo.status = SyncStatus::Ok;
         }
-        else if (res.credentials.vaultKey.empty())
+        else
         {
-            std::string tkVk = jr.GetString("vault_key");
-            if (!tkVk.empty())
+            if (res.accountInfo.lockResetAt <= 0)
+                res.accountInfo.lockResetAt = std::max<int64_t>(0, jr.GetInt("lock_reset_at", 0));
+            if (res.credentials.vaultKey.empty())
             {
-                res.credentials.vaultKey = tkVk;
-                res.accountInfo.vaultKey = std::move(tkVk);
+                std::string tkVk = jr.GetString("vault_key");
+                if (!tkVk.empty())
+                {
+                    res.credentials.vaultKey = tkVk;
+                    res.accountInfo.vaultKey = std::move(tkVk);
+                }
             }
         }
 
@@ -1139,6 +1213,8 @@ namespace Lan2FA::Core
         WipeString(resp.body);
         if (resp.statusCode == 401 || resp.statusCode == 403)
         {
+            if (resp.statusCode == 401)
+                ClearRevokedAuthTokens(authMode, inOutCred, outCredUpdated);
             info.status = SyncStatus::AuthFailed;
             info.errorMessage = jr.GetString("message", "身份凭证无效或已过期，请重新登录");
             return info;
@@ -1159,6 +1235,7 @@ namespace Lan2FA::Core
         info.lockRequired = (info.lockMode != SyncLockMode::None);
         info.hasVault = jr.GetBool("has_vault", false);
         info.revision = std::max<int64_t>(0, jr.GetInt("revision", 0));
+        info.lockResetAt = std::max<int64_t>(0, jr.GetInt("lock_reset_at", 0));
         info.vaultKey = jr.GetString("vault_key");
         if (!info.vaultKey.empty() && info.vaultKey != inOutCred.vaultKey)
         {
@@ -1191,8 +1268,15 @@ namespace Lan2FA::Core
 
         std::string vaultUrl = normUrl + std::string(SyncConfig::kVaultPath);
 
-        for (int attempt = 0; attempt < 2; ++attempt)
+        for (int attempt = 0; attempt < 3; ++attempt)
         {
+            res.httpStatus = 0;
+            res.remoteLockResetAt = 0;
+            res.globalLockResetDetected = false;
+            res.localLockAutoDisabled = false;
+            res.mergedAccounts.clear();
+            res.mergedTombstones.clear();
+
             // 1. Pull remote encrypted vault blob
             auto getResp = SendAuthorizedJson("GET", vaultUrl, {}, normUrl, authMode, inOutCred, clientId, deviceId, outCredUpdated);
             if (!getResp.transportOk)
@@ -1201,8 +1285,11 @@ namespace Lan2FA::Core
                 res.errorMessage = getResp.error;
                 return res;
             }
+            res.httpStatus = getResp.statusCode;
             if (getResp.statusCode == 401 || getResp.statusCode == 403)
             {
+                if (getResp.statusCode == 401)
+                    ClearRevokedAuthTokens(authMode, inOutCred, outCredUpdated);
                 res.status = SyncStatus::AuthFailed;
                 res.errorMessage = "登录凭证已过期，请重新登录云同步";
                 return res;
@@ -1213,19 +1300,31 @@ namespace Lan2FA::Core
             SyncLockMode remoteLockMode = SyncLockMode::None;
             SyncLockMode otherDevicesLockMode = SyncLockMode::None;
             int64_t remoteRevision = 0;
+            int64_t remoteLockResetAt = 0;
             bool remoteHasData = false;
+            bool globalResetTriggered = false;
 
             if (getResp.statusCode == 200 || getResp.statusCode == 404)
             {
                 ApiJsonReader jr{ getResp.body };
                 WipeString(getResp.body);
                 remoteRevision = std::max<int64_t>(0, jr.GetInt("revision", 0));
+                remoteLockResetAt = std::max<int64_t>(0, jr.GetInt("lock_reset_at", 0));
+                res.remoteLockResetAt = remoteLockResetAt;
                 bool lockReq = jr.GetBool("lock_required", false);
                 remoteLockMode = StringToSyncLockMode(jr.GetString("lock_mode"), lockReq);
                 otherDevicesLockMode = StringToSyncLockMode(jr.GetString("other_devices_lock_mode"), false);
 
+                globalResetTriggered = ShouldApplyGlobalLockReset(
+                    remoteLockMode,
+                    remoteLockResetAt,
+                    options.lastHandledResetAt,
+                    options.localLockSetAt);
+
                 // Security: block unexpected server-side downgrade below client-pinned knownRemoteLockMode
+                // unless user explicitly confirmed downgrade OR a verified /forget lock_reset_at occurred.
                 if (!options.allowDowngrade &&
+                    !globalResetTriggered &&
                     options.knownRemoteLockMode != SyncLockMode::None &&
                     static_cast<int>(remoteLockMode) < static_cast<int>(options.knownRemoteLockMode))
                 {
@@ -1237,7 +1336,8 @@ namespace Lan2FA::Core
                 }
 
                 std::string remoteVaultKey = jr.GetString("vault_key");
-                if (remoteVaultKey.size() >= 32 && remoteVaultKey != inOutCred.vaultKey)
+                bool hadRemoteVaultKey = (remoteVaultKey.size() >= 32);
+                if (hadRemoteVaultKey && remoteVaultKey != inOutCred.vaultKey)
                 {
                     WipeString(inOutCred.vaultKey);
                     inOutCred.vaultKey = std::move(remoteVaultKey);
@@ -1314,7 +1414,16 @@ namespace Lan2FA::Core
                         }
 
                         std::string decryptedJson;
-                        if (!SecurityService::DecryptLanpBackup(cipherBytes->data(), cipherBytes->size(), decryptKey, decryptedJson))
+                        bool decrypted = SecurityService::DecryptLanpBackup(cipherBytes->data(), cipherBytes->size(), decryptKey, decryptedJson);
+                        if (!decrypted && remoteLockMode == SyncLockMode::None && !hadRemoteVaultKey)
+                        {
+                            auto info = VerifyConnection(normUrl, authMode, inOutCred, clientId, deviceId, outCredUpdated, true);
+                            if (info.status == SyncStatus::Ok && info.vaultKey.size() >= 32)
+                            {
+                                decrypted = SecurityService::DecryptLanpBackup(cipherBytes->data(), cipherBytes->size(), inOutCred.vaultKey, decryptedJson);
+                            }
+                        }
+                        if (!decrypted)
                         {
                             res.remoteLockMode = remoteLockMode;
                             res.otherDevicesLockMode = otherDevicesLockMode;
@@ -1344,7 +1453,7 @@ namespace Lan2FA::Core
                             res.errorMessage = "解密后的备份结构无效";
                             return res;
                         }
-                        if (!options.allowDowngrade)
+                        if (!options.allowDowngrade && !globalResetTriggered)
                             remoteLockMode = MaxSyncLockMode(remoteLockMode, bundleLockMode);
                     }
                 }
@@ -1357,14 +1466,32 @@ namespace Lan2FA::Core
                 return res;
             }
 
-            // 2. Compute effective lock mode across this device, pinned local history, and remote/other devices
-            SyncLockMode deviceFloor = MaxSyncLockMode(options.localDeviceLockMode, otherDevicesLockMode);
-            SyncLockMode pinnedFloor = options.allowDowngrade
-                ? deviceFloor
-                : MaxSyncLockMode(deviceFloor, options.knownRemoteLockMode);
-            SyncLockMode effectiveLockMode = options.allowDowngrade
-                ? pinnedFloor
-                : MaxSyncLockMode(pinnedFloor, remoteLockMode);
+            // 2. Compute effective lock mode across this device, pinned local history, and remote/other devices.
+            // If /forget global lock reset triggered, strictly force none & replace local lock state instead of re-locking.
+            SyncLockMode outgoingDeviceLockMode = options.localDeviceLockMode;
+            SyncLockMode effectiveLockMode = SyncLockMode::None;
+            if (globalResetTriggered)
+            {
+                outgoingDeviceLockMode = SyncLockMode::None;
+                otherDevicesLockMode = SyncLockMode::None;
+                effectiveLockMode = SyncLockMode::None;
+                res.globalLockResetDetected = true;
+                res.localLockAutoDisabled = (options.localDeviceLockMode != SyncLockMode::None);
+            }
+            else
+            {
+                SyncLockMode deviceFloor = MaxSyncLockMode(options.localDeviceLockMode, otherDevicesLockMode);
+                SyncLockMode pinnedFloor = options.allowDowngrade
+                    ? deviceFloor
+                    : MaxSyncLockMode(deviceFloor, options.knownRemoteLockMode);
+                effectiveLockMode = options.allowDowngrade
+                    ? pinnedFloor
+                    : MaxSyncLockMode(pinnedFloor, remoteLockMode);
+                res.globalLockResetDetected = (remoteLockMode == SyncLockMode::None &&
+                                               remoteLockResetAt > 0 &&
+                                               remoteLockResetAt > options.lastHandledResetAt);
+                res.localLockAutoDisabled = false;
+            }
 
             res.remoteLockMode = effectiveLockMode;
             res.otherDevicesLockMode = otherDevicesLockMode;
@@ -1388,7 +1515,7 @@ namespace Lan2FA::Core
             std::string_view encryptKey;
             if (effectiveLockMode == SyncLockMode::None)
             {
-                if (!options.overrideEncryptSecret.empty())
+                if (!options.overrideEncryptSecret.empty() && !globalResetTriggered)
                 {
                     encryptKey = options.overrideEncryptSecret;
                 }
@@ -1469,7 +1596,7 @@ namespace Lan2FA::Core
             putBody << "{"
                     << "\"base_revision\":" << remoteRevision << ","
                     << "\"device_id\":" << EscapeJson(deviceId) << ","
-                    << "\"device_lock_mode\":" << EscapeJson(SyncLockModeToString(options.localDeviceLockMode)) << ","
+                    << "\"device_lock_mode\":" << EscapeJson(SyncLockModeToString(outgoingDeviceLockMode)) << ","
                     << "\"lock_mode\":" << EscapeJson(SyncLockModeToString(effectiveLockMode)) << ","
                     << "\"lock_enabled\":" << (effectiveLockMode != SyncLockMode::None ? "true" : "false") << ","
                     << "\"checksum_sha256\":" << EscapeJson(sha) << ","
@@ -1483,13 +1610,16 @@ namespace Lan2FA::Core
                 res.errorMessage = putResp.error;
                 return res;
             }
-            if (putResp.statusCode == 409 && attempt == 0)
+            res.httpStatus = putResp.statusCode;
+            if (putResp.statusCode == 409 && attempt < 2)
             {
-                // Optimistic concurrency or device lock policy conflict -> auto pull, merge & retry once!
+                // Optimistic concurrency or device lock policy conflict -> auto pull, check lock_reset_at, merge & retry!
                 continue;
             }
             if (putResp.statusCode == 401 || putResp.statusCode == 403)
             {
+                if (putResp.statusCode == 401)
+                    ClearRevokedAuthTokens(authMode, inOutCred, outCredUpdated);
                 res.status = SyncStatus::AuthFailed;
                 res.errorMessage = "登录凭证已失效，请重新登录";
                 return res;
@@ -1504,6 +1634,9 @@ namespace Lan2FA::Core
 
             ApiJsonReader pjr{ putResp.body };
             res.newRevision = std::max<int64_t>(remoteRevision + 1, pjr.GetInt("revision", remoteRevision + 1));
+            int64_t putResetAt = std::max<int64_t>(0, pjr.GetInt("lock_reset_at", 0));
+            if (putResetAt > res.remoteLockResetAt)
+                res.remoteLockResetAt = putResetAt;
             std::string respLockMode = pjr.GetString("lock_mode");
             if (!respLockMode.empty())
                 res.remoteLockMode = StringToSyncLockMode(respLockMode, effectiveLockMode != SyncLockMode::None);
@@ -1586,8 +1719,11 @@ namespace Lan2FA::Core
             res.errorMessage = putResp.error;
             return res;
         }
+        res.httpStatus = putResp.statusCode;
         if (putResp.statusCode == 401 || putResp.statusCode == 403)
         {
+            if (putResp.statusCode == 401)
+                ClearRevokedAuthTokens(authMode, inOutCred, outCredUpdated);
             res.status = SyncStatus::AuthFailed;
             res.errorMessage = "登录凭证已失效，请重新登录";
             return res;

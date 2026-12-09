@@ -23,7 +23,13 @@ namespace Lan2FA::Core
             std::string_view urlOrDomain,
             const std::wstring& customBaseDir = {});
 
-        // Resolve a cached icon filename (or absolute path) to a full local path.
+        // Strict allowlist check for locally cached icon filenames ("icon_<uuid>.png" or ".svg").
+        static bool IsSafeCachedIconFilename(std::string_view filename);
+
+        // Validates SVG payload size and rejects dangerous/external markup (scripts, XXE, external hrefs).
+        static bool IsSafeSvgContent(const uint8_t* data, size_t size);
+
+        // Resolve a cached icon filename (never accepts arbitrary/UNC/traversal paths) to a full local path.
         static std::wstring ResolveIconPath(
             std::string_view iconValue,
             const std::wstring& customBaseDir = {});

@@ -74,12 +74,15 @@ namespace winrt::Lan2FA::implementation
         void LockHelloUnlock_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         void LockPasswordUnlock_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         void LockPasswordBox_KeyDown(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& e);
+        void LockForget_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
+        fire_and_forget LockCheckReset_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         fire_and_forget ExportLanp_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         fire_and_forget CheckUpdate_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         void OpenStorePage_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
 
         // Cloud Sync (E2EE)
         fire_and_forget SyncConnect_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
+        void SyncForgotAccount_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         void SyncCancelOAuth_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         fire_and_forget SyncNow_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
         fire_and_forget SyncDisconnect_Click(Windows::Foundation::IInspectable const& sender, Microsoft::UI::Xaml::RoutedEventArgs const& e);
@@ -140,12 +143,19 @@ namespace winrt::Lan2FA::implementation
             bool allowDowngrade = false,
             std::string overrideDecryptSecret = {},
             std::string overrideEncryptSecret = {},
-            bool forcePush = false);
+            bool forcePush = false,
+            bool preverifiedRemote = false,
+            int64_t knownRemoteLockResetAt = 0);
         Windows::Foundation::IAsyncAction ReconcileCloudSyncLockStateAsync(
             std::string newlySetAppPassword = {},
             std::string previousAppPassword = {},
             bool isDisablingLock = false);
         fire_and_forget TriggerAutoSyncIfConnected();
+        std::string ResolveActiveSyncServerUrl(bool updateFromSelfHostInputs = false);
+        void ApplyLocalLockStateDisabled();
+        void HandleSyncAuthRevoked(bool silent);
+        Windows::Foundation::IAsyncOperation<bool> CheckAndApplyCloudLockResetAsync(bool silent = false);
+        Windows::Foundation::IAsyncOperation<bool> ProbeAndHandleGlobalResetWhileLockedAsync(bool allowInteractiveOAuth, bool silent);
 
         ::Lan2FA::Core::VaultStorage m_vault;
         ::Lan2FA::Core::AppSettings m_settings{};

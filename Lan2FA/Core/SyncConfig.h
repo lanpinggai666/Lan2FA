@@ -17,6 +17,7 @@ namespace Lan2FA::Core::SyncConfig
     inline constexpr std::string_view kAuthVerifyPath = "/api/v1/auth/verify";
     inline constexpr std::string_view kAuthRevokePath = "/api/v1/auth/revoke";
     inline constexpr std::string_view kVaultPath = "/api/v1/vault";
+    inline constexpr std::string_view kForgetPath = "/forget";
     inline constexpr std::string_view kOAuthScope = "vault:sync";
 
     inline bool IsOfficialServiceConfigured()

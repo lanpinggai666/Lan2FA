@@ -35,33 +35,28 @@ static int line_intersect(const struct quirc_point *p0,
 			  const struct quirc_point *q1,
 			  struct quirc_point *r)
 {
-	/* (a, b) is perpendicular to line p */
-	int a = -(p1->y - p0->y);
-	int b = p1->x - p0->x;
+	/* Use 64-bit integer arithmetic to avoid signed 32-bit overflow and INT_MIN/-1 traps */
+	int64_t a = -((int64_t)p1->y - (int64_t)p0->y);
+	int64_t b = (int64_t)p1->x - (int64_t)p0->x;
 
-	/* (c, d) is perpendicular to line q */
-	int c = -(q1->y - q0->y);
-	int d = q1->x - q0->x;
+	int64_t c = -((int64_t)q1->y - (int64_t)q0->y);
+	int64_t d = (int64_t)q1->x - (int64_t)q0->x;
 
-	/* e and f are dot products of the respective vectors with p and q */
-	int e = a * p1->x + b * p1->y;
-	int f = c * q1->x + d * q1->y;
+	int64_t e = a * (int64_t)p1->x + b * (int64_t)p1->y;
+	int64_t f = c * (int64_t)q1->x + d * (int64_t)q1->y;
 
-	/* Now we need to solve:
-	 *     [a b] [rx]   [e]
-	 *     [c d] [ry] = [f]
-	 *
-	 * We do this by inverting the matrix and applying it to (e, f):
-	 *       [ d -b] [e]   [rx]
-	 * 1/det [-c  a] [f] = [ry]
-	 */
-	int det = (a * d) - (b * c);
+	int64_t det = (a * d) - (b * c);
 
 	if (!det)
 		return 0;
 
-	r->x = (d * e - b * f) / det;
-	r->y = (-c * e + a * f) / det;
+	int64_t rx = (d * e - b * f) / det;
+	int64_t ry = (-c * e + a * f) / det;
+	if (rx < INT_MIN / 2 || rx > INT_MAX / 2 || ry < INT_MIN / 2 || ry > INT_MAX / 2)
+		return 0;
+
+	r->x = (int)rx;
+	r->y = (int)ry;
 
 	return 1;
 }
@@ -524,7 +519,9 @@ static void test_capstone(struct quirc *q, unsigned int x, unsigned int y,
 		return;
 
 	/* Ratio should ideally be 37.5 */
-	ratio = stone_reg->count * 100 / ring_reg->count;
+	if (ring_reg->count <= 0 || stone_reg->count < 0)
+		return;
+	ratio = (unsigned int)(((uint64_t)stone_reg->count * 100ULL) / (uint64_t)ring_reg->count);
 	if (ratio < 10 || ratio > 70)
 		return;
 
@@ -773,7 +770,7 @@ static int fitness_all(const struct quirc *q, int index)
 {
 	const struct quirc_grid *qr = &q->grids[index];
 	int version = (qr->grid_size - 17) / 4;
-	const struct quirc_version_info *info = &quirc_version_db[version];
+	const struct quirc_version_info *info;
 	int score = 0;
 	int i, j;
 	int ap_count;
@@ -793,6 +790,8 @@ static int fitness_all(const struct quirc *q, int index)
 
 	if (version < 0 || version > QUIRC_MAX_VERSION)
 		return score;
+
+	info = &quirc_version_db[version];
 
 	/* Check alignment patterns */
 	ap_count = 0;
@@ -1125,14 +1124,16 @@ void quirc_end(struct quirc *q)
 void quirc_extract(const struct quirc *q, int index,
 		   struct quirc_code *code)
 {
-	const struct quirc_grid *qr = &q->grids[index];
+	const struct quirc_grid *qr;
 	int y;
 	int i = 0;
 
 	memset(code, 0, sizeof(*code));
 
-	if (index < 0 || index > q->num_grids)
+	if (index < 0 || index >= q->num_grids)
 		return;
+
+	qr = &q->grids[index];
 
 	perspective_map(qr->c, 0.0, 0.0, &code->corners[0]);
 	perspective_map(qr->c, qr->grid_size, 0.0, &code->corners[1]);

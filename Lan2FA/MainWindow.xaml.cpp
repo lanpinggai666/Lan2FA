@@ -243,6 +243,10 @@ namespace winrt::Lan2FA::implementation
                 {
                     LockHelloButton().Focus(FocusState::Programmatic);
                 }
+                if (m_settings.syncEnabled)
+                {
+                    ProbeAndHandleGlobalResetWhileLockedAsync(false, true);
+                }
             }
             else
             {
@@ -251,6 +255,10 @@ namespace winrt::Lan2FA::implementation
                 {
                     m_startupUpdateChecked = true;
                     CheckForUpdatesAsync(true);
+                }
+                if (m_settings.syncEnabled && m_syncCred.HasAuthMaterial())
+                {
+                    CheckAndApplyCloudLockResetAsync(true);
                 }
             }
         });
@@ -568,6 +576,13 @@ namespace winrt::Lan2FA::implementation
         LockErrorText().Text(L"");
         LockErrorText().Visibility(Visibility::Collapsed);
 
+        std::string forgetBaseUrl = ResolveActiveSyncServerUrl();
+        bool syncBound = m_settings.syncEnabled || !m_settings.syncAccountEmail.empty();
+        LockResetPanel().Visibility(!forgetBaseUrl.empty() ? Visibility::Visible : Visibility::Collapsed);
+        LockForgetLinkButton().Visibility(!forgetBaseUrl.empty() ? Visibility::Visible : Visibility::Collapsed);
+        LockCheckResetButton().Visibility((syncBound && !forgetBaseUrl.empty()) ? Visibility::Visible : Visibility::Collapsed);
+        LockCheckResetButton().IsEnabled(true);
+
         if (hasPw)
         {
             LockPasswordButton().Content(box_value(hasHello ? L"使用密码解锁" : L"解锁"));
@@ -640,6 +655,11 @@ namespace winrt::Lan2FA::implementation
         SyncCloudControls();
         RefreshFilteredAccounts();
         UpdateIdleLockTimer();
+
+        if (m_settings.syncEnabled && m_syncCred.HasAuthMaterial())
+        {
+            CheckAndApplyCloudLockResetAsync(true);
+        }
 
         if (m_isLoaded)
         {
@@ -1871,6 +1891,50 @@ namespace winrt::Lan2FA::implementation
         }
     }
 
+    void MainWindow::LockForget_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        std::string serverUrl = ResolveActiveSyncServerUrl();
+        if (serverUrl.empty())
+        {
+            LockErrorText().Text(L"尚未配置有效的云同步服务器地址");
+            LockErrorText().Visibility(Visibility::Visible);
+            return;
+        }
+        std::string err;
+        if (!SyncService::OpenServerForgetPage(serverUrl, "sync", err))
+        {
+            LockErrorText().Text(hstring(Utf8ToWide(err)));
+            LockErrorText().Visibility(Visibility::Visible);
+            return;
+        }
+        if (m_settings.syncEnabled || !m_settings.syncAccountEmail.empty())
+        {
+            LockCheckResetButton().Visibility(Visibility::Visible);
+            LockErrorText().Text(L"已在浏览器打开重置页；完成全平台关闭应用锁后，请点击下方「检查并解锁」");
+            LockErrorText().Visibility(Visibility::Visible);
+        }
+        else
+        {
+            LockErrorText().Text(L"当前设备未绑定云同步账号，网页重置仅适用于已开启云同步的账号");
+            LockErrorText().Visibility(Visibility::Visible);
+        }
+    }
+
+    fire_and_forget MainWindow::LockCheckReset_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!m_isLocked || m_unlockBusy) co_return;
+        auto lifetime = get_strong();
+        LockCheckResetButton().IsEnabled(false);
+        LockErrorText().Visibility(Visibility::Collapsed);
+
+        bool unlocked = co_await ProbeAndHandleGlobalResetWhileLockedAsync(true, false);
+
+        if (!unlocked && m_isLocked)
+        {
+            LockCheckResetButton().IsEnabled(true);
+        }
+    }
+
     fire_and_forget MainWindow::LockEnabledToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
     {
         if (m_loadingSettings || m_securityBusy) co_return;
@@ -1883,7 +1947,11 @@ namespace winrt::Lan2FA::implementation
 
         bool lockStateChanged = false;
         bool turnedOff = false;
+        bool checkCloudReset = false;
         std::string newAppPw;
+        std::string forgetUrl = (m_settings.syncEnabled || !m_settings.syncAccountEmail.empty())
+            ? ResolveActiveSyncServerUrl()
+            : std::string{};
 
         if (wantOn)
         {
@@ -1897,7 +1965,8 @@ namespace winrt::Lan2FA::implementation
                     std::string verifiedPw;
                     proceed = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
                         RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings,
-                        L"验证应用密码以加密本地密钥库", &verifiedPw, /*forceAppPassword=*/true);
+                        L"验证应用密码以加密本地密钥库", &verifiedPw, /*forceAppPassword=*/true,
+                        forgetUrl, &checkCloudReset);
                     if (proceed && !verifiedPw.empty())
                     {
                         m_sessionVaultPassword = verifiedPw;
@@ -1911,6 +1980,7 @@ namespace winrt::Lan2FA::implementation
                 if (proceed)
                 {
                     m_settings.lockEnabled = true;
+                    m_settings.localLockSetAt = GetCurrentUnixTimeSeconds();
                     m_vault.SaveSettings(m_settings);
                     SaveVault();
                     if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
@@ -1929,6 +1999,7 @@ namespace winrt::Lan2FA::implementation
                     {
                         m_settings.useWindowsHello = true;
                         m_settings.lockEnabled = true;
+                        m_settings.localLockSetAt = GetCurrentUnixTimeSeconds();
                         m_vault.SaveSettings(m_settings);
                         SaveVault();
                         if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
@@ -1949,6 +2020,7 @@ namespace winrt::Lan2FA::implementation
                         m_settings.passwordHashHex = std::move(hash);
                         m_settings.passwordKdfIterations = newKdfIter;
                         m_settings.lockEnabled = true;
+                        m_settings.localLockSetAt = GetCurrentUnixTimeSeconds();
                         if (!m_sessionVaultPassword.empty())
                             SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
                         m_sessionVaultPassword = newAppPw;
@@ -1964,10 +2036,12 @@ namespace winrt::Lan2FA::implementation
         else
         {
             bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以关闭应用锁");
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以关闭应用锁",
+                nullptr, false, forgetUrl, &checkCloudReset);
             if (verified)
             {
                 m_settings.lockEnabled = false;
+                m_settings.localLockSetAt = 0;
                 if (!m_sessionVaultPassword.empty())
                 {
                     SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
@@ -1989,8 +2063,13 @@ namespace winrt::Lan2FA::implementation
 
         if (lockStateChanged)
             co_await ReconcileCloudSyncLockStateAsync(std::move(newAppPw), {}, turnedOff);
-        else if (!newAppPw.empty())
-            SecureZeroMemory(newAppPw.data(), newAppPw.size());
+        else
+        {
+            if (!newAppPw.empty())
+                SecureZeroMemory(newAppPw.data(), newAppPw.size());
+            if (checkCloudReset)
+                co_await CheckAndApplyCloudLockResetAsync(false);
+        }
     }
 
     fire_and_forget MainWindow::WindowsHelloToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
@@ -2005,7 +2084,11 @@ namespace winrt::Lan2FA::implementation
 
         bool lockStateChanged = false;
         bool turnedOff = false;
+        bool checkCloudReset = false;
         std::string verifiedAppPw;
+        std::string forgetUrl = (m_settings.syncEnabled || !m_settings.syncAccountEmail.empty())
+            ? ResolveActiveSyncServerUrl()
+            : std::string{};
 
         if (wantOn)
         {
@@ -2021,6 +2104,7 @@ namespace winrt::Lan2FA::implementation
                 {
                     m_settings.useWindowsHello = true;
                     m_settings.lockEnabled = true;
+                    m_settings.localLockSetAt = GetCurrentUnixTimeSeconds();
                     m_vault.SaveSettings(m_settings);
                     SaveVault();
                     if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
@@ -2038,7 +2122,8 @@ namespace winrt::Lan2FA::implementation
                 bool willBecomePwdOnly = m_settings.HasAppPassword();
                 allowed = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
                     RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings,
-                    L"验证身份以关闭 Windows Hello", &verifiedAppPw, /*forceAppPassword=*/willBecomePwdOnly);
+                    L"验证身份以关闭 Windows Hello", &verifiedAppPw, /*forceAppPassword=*/willBecomePwdOnly,
+                    forgetUrl, &checkCloudReset);
             }
             if (allowed)
             {
@@ -2046,6 +2131,7 @@ namespace winrt::Lan2FA::implementation
                 if (!m_settings.HasAppPassword())
                 {
                     m_settings.lockEnabled = false;
+                    m_settings.localLockSetAt = 0;
                     if (!m_sessionVaultPassword.empty())
                     {
                         SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
@@ -2074,8 +2160,13 @@ namespace winrt::Lan2FA::implementation
 
         if (lockStateChanged)
             co_await ReconcileCloudSyncLockStateAsync(std::move(verifiedAppPw), {}, turnedOff);
-        else if (!verifiedAppPw.empty())
-            SecureZeroMemory(verifiedAppPw.data(), verifiedAppPw.size());
+        else
+        {
+            if (!verifiedAppPw.empty())
+                SecureZeroMemory(verifiedAppPw.data(), verifiedAppPw.size());
+            if (checkCloudReset)
+                co_await CheckAndApplyCloudLockResetAsync(false);
+        }
     }
 
     fire_and_forget MainWindow::SetPassword_Click(IInspectable const&, RoutedEventArgs const&)
@@ -2087,11 +2178,17 @@ namespace winrt::Lan2FA::implementation
 
         bool hasExisting = m_settings.HasAppPassword();
         bool allowed = true;
+        bool checkCloudReset = false;
+        std::string forgetUrl = (m_settings.syncEnabled || !m_settings.syncAccountEmail.empty())
+            ? ResolveActiveSyncServerUrl()
+            : std::string{};
+
         // Security: if Windows Hello lock is already active without a backup password, verify identity before adding one!
         if (!hasExisting && m_settings.IsSecurityActive())
         {
             allowed = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以添加应用密码");
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以添加应用密码",
+                nullptr, false, forgetUrl, &checkCloudReset);
         }
 
         std::string newSalt, newHash, newAppPw, prevAppPw;
@@ -2110,7 +2207,9 @@ namespace winrt::Lan2FA::implementation
                 newHash,
                 newKdfIter,
                 &newAppPw,
-                &prevAppPw);
+                &prevAppPw,
+                forgetUrl,
+                &checkCloudReset);
         }
 
         if (ok)
@@ -2119,6 +2218,7 @@ namespace winrt::Lan2FA::implementation
             m_settings.passwordHashHex = std::move(newHash);
             m_settings.passwordKdfIterations = newKdfIter;
             m_settings.lockEnabled = true;
+            m_settings.localLockSetAt = GetCurrentUnixTimeSeconds();
             if (!m_sessionVaultPassword.empty())
                 SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
             m_sessionVaultPassword = newAppPw;
@@ -2141,6 +2241,8 @@ namespace winrt::Lan2FA::implementation
         {
             if (!newAppPw.empty()) SecureZeroMemory(newAppPw.data(), newAppPw.size());
             if (!prevAppPw.empty()) SecureZeroMemory(prevAppPw.data(), prevAppPw.size());
+            if (checkCloudReset)
+                co_await CheckAndApplyCloudLockResetAsync(false);
         }
     }
 
@@ -2151,8 +2253,14 @@ namespace winrt::Lan2FA::implementation
         m_dialogOpen = true;
         auto lifetime = get_strong();
 
+        bool checkCloudReset = false;
+        std::string forgetUrl = (m_settings.syncEnabled || !m_settings.syncAccountEmail.empty())
+            ? ResolveActiveSyncServerUrl()
+            : std::string{};
+
         bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-            RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以移除应用密码");
+            RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以移除应用密码",
+            nullptr, false, forgetUrl, &checkCloudReset);
 
         if (verified)
         {
@@ -2164,7 +2272,10 @@ namespace winrt::Lan2FA::implementation
                 m_sessionVaultPassword.clear();
             }
             if (!m_settings.useWindowsHello)
+            {
                 m_settings.lockEnabled = false;
+                m_settings.localLockSetAt = 0;
+            }
             m_vault.SaveSettings(m_settings);
             SaveVault();
             if (m_syncCred.HasAuthMaterial()) SaveSyncCreds();
@@ -2178,6 +2289,8 @@ namespace winrt::Lan2FA::implementation
 
         if (verified && !m_settings.useWindowsHello)
             co_await ReconcileCloudSyncLockStateAsync({}, {}, true);
+        else if (!verified && checkCloudReset)
+            co_await CheckAndApplyCloudLockResetAsync(false);
     }
 
     void MainWindow::AutoLockCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
@@ -2362,6 +2475,8 @@ namespace winrt::Lan2FA::implementation
                 SyncStatusSubtitle().Text(L"未连接");
         }
 
+        SyncForgotAccountLink().Visibility((!connected && !m_oauthWaiting) ? Visibility::Visible : Visibility::Collapsed);
+
         SyncConnectButton().Visibility(connected ? Visibility::Collapsed : Visibility::Visible);
         SyncConnectButton().Content(box_value(m_oauthWaiting ? L"等待授权..." : (apiKeyMode ? L"连接并同步" : L"网页登录")));
         SyncConnectButton().IsEnabled(!m_syncBusy && !m_oauthWaiting);
@@ -2420,6 +2535,420 @@ namespace winrt::Lan2FA::implementation
     void MainWindow::SyncCancelOAuth_Click(IInspectable const&, RoutedEventArgs const&)
     {
         if (m_oauthCancelFlag) m_oauthCancelFlag->store(true);
+    }
+
+    std::string MainWindow::ResolveActiveSyncServerUrl(bool updateFromSelfHostInputs)
+    {
+        if (updateFromSelfHostInputs && m_settings.syncProviderMode == static_cast<int>(SyncProviderMode::SelfHosted))
+        {
+            m_settings.syncServerUrl = WideToUtf8(SyncServerUrlBox().Text());
+            m_settings.syncOAuthClientId = WideToUtf8(SyncClientIdBox().Text());
+        }
+        std::string url, err;
+        if (!SyncService::ResolveServerBaseUrl(m_settings, url, err))
+            return {};
+        return url;
+    }
+
+    void MainWindow::SyncForgotAccount_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        std::string serverUrl = ResolveActiveSyncServerUrl(true);
+        if (serverUrl.empty())
+        {
+            ShowInfo(
+                m_settings.syncProviderMode == 0 ? L"官方云服务接口已预留" : L"服务器地址无效",
+                L"请先填写有效的云同步服务器地址 (HTTPS)",
+                InfoBarSeverity::Informational);
+            return;
+        }
+        std::string err;
+        if (!SyncService::OpenServerForgetPage(serverUrl, "account", err))
+            ShowInfo(L"无法打开忘记密码页面", hstring(Utf8ToWide(err)), InfoBarSeverity::Warning);
+    }
+
+    void MainWindow::ApplyLocalLockStateDisabled()
+    {
+        m_settings.lockEnabled = false;
+        m_settings.useWindowsHello = false;
+        m_settings.passwordSaltHex.clear();
+        m_settings.passwordHashHex.clear();
+        m_settings.passwordKdfIterations = SecurityService::kPbkdf2Iterations;
+        m_settings.localLockSetAt = 0;
+        m_settings.syncRemoteLockMode = static_cast<int>(SyncLockMode::None);
+        m_settings.syncRemoteLockRequired = false;
+
+        if (!m_sessionVaultPassword.empty())
+        {
+            SecureZeroMemory(m_sessionVaultPassword.data(), m_sessionVaultPassword.size());
+            m_sessionVaultPassword.clear();
+        }
+        if (!m_syncCred.syncPassword.empty())
+        {
+            SecureZeroMemory(m_syncCred.syncPassword.data(), m_syncCred.syncPassword.size());
+            m_syncCred.syncPassword.clear();
+        }
+
+        m_vault.SaveSettings(m_settings);
+        SaveVault();
+        if (m_syncCred.HasAuthMaterial() || m_syncCred.HasVaultKey())
+            SaveSyncCreds();
+        else
+            m_vault.ClearSyncCredentials();
+    }
+
+    void MainWindow::HandleSyncAuthRevoked(bool silent)
+    {
+        if (!m_syncCred.accessToken.empty())
+            SecureZeroMemory(m_syncCred.accessToken.data(), m_syncCred.accessToken.size());
+        m_syncCred.accessToken.clear();
+        if (!m_syncCred.refreshToken.empty())
+            SecureZeroMemory(m_syncCred.refreshToken.data(), m_syncCred.refreshToken.size());
+        m_syncCred.refreshToken.clear();
+        if (!m_syncCred.apiKey.empty())
+            SecureZeroMemory(m_syncCred.apiKey.data(), m_syncCred.apiKey.size());
+        m_syncCred.apiKey.clear();
+        if (!m_syncCred.vaultKey.empty())
+            SecureZeroMemory(m_syncCred.vaultKey.data(), m_syncCred.vaultKey.size());
+        m_syncCred.vaultKey.clear();
+        if (!m_syncCred.syncPassword.empty())
+            SecureZeroMemory(m_syncCred.syncPassword.data(), m_syncCred.syncPassword.size());
+        m_syncCred.syncPassword.clear();
+        m_syncCred.tokenExpiresAt = 0;
+
+        m_settings.syncEnabled = false;
+        m_vault.SaveSettings(m_settings);
+        if (!m_isLocked || m_settings.LocalSyncLockMode() != SyncLockMode::AppPassword)
+            m_vault.ClearSyncCredentials();
+
+        SyncCloudControls();
+        if (!silent)
+        {
+            ShowInfo(
+                L"云同步授权已失效",
+                L"登录凭证已被吊销或过期（可能已在其他端重置安全设置），请重新登录云同步",
+                InfoBarSeverity::Warning);
+        }
+    }
+
+    Windows::Foundation::IAsyncOperation<bool> MainWindow::CheckAndApplyCloudLockResetAsync(bool silent)
+    {
+        if (m_isLocked || m_syncBusy || m_oauthWaiting) co_return false;
+        if (!m_settings.syncEnabled || !m_syncCred.HasAuthMaterial()) co_return false;
+
+        std::string serverUrl, urlErr;
+        if (!SyncService::ResolveServerBaseUrl(m_settings, serverUrl, urlErr))
+            co_return false;
+
+        auto lifetime = get_strong();
+        auto uiDispatcher = DispatcherQueue();
+
+        bool isSelfHosted = (m_settings.syncProviderMode == static_cast<int>(SyncProviderMode::SelfHosted));
+        SyncAuthMode authMode = (isSelfHosted && m_settings.syncAuthMode == static_cast<int>(SyncAuthMode::ApiKey))
+            ? SyncAuthMode::ApiKey
+            : SyncAuthMode::WebOAuth;
+        std::string clientId = isSelfHosted
+            ? (m_settings.syncOAuthClientId.empty() ? std::string(SyncConfig::kDefaultSelfHostedClientId) : m_settings.syncOAuthClientId)
+            : std::string(SyncConfig::kOfficialOAuthClientId);
+        std::string devId = m_settings.syncDeviceId;
+        SyncCredentials credCopy = m_syncCred;
+        bool credUpdated = false;
+
+        m_syncBusy = true;
+        SyncCloudControls();
+        co_await resume_background();
+        auto acctInfo = SyncService::VerifyConnection(serverUrl, authMode, credCopy, clientId, devId, credUpdated, true);
+        co_await wil::resume_foreground(uiDispatcher);
+        m_syncBusy = false;
+
+        if (credUpdated)
+        {
+            m_syncCred.accessToken = credCopy.accessToken;
+            m_syncCred.refreshToken = credCopy.refreshToken;
+            m_syncCred.tokenExpiresAt = credCopy.tokenExpiresAt;
+            if (!credCopy.vaultKey.empty())
+                m_syncCred.vaultKey = credCopy.vaultKey;
+        }
+        credCopy.ClearSecure();
+        SyncCloudControls();
+
+        if (acctInfo.status == SyncStatus::AuthFailed)
+        {
+            HandleSyncAuthRevoked(silent);
+            co_return false;
+        }
+        if (acctInfo.status != SyncStatus::Ok)
+        {
+            if (!silent)
+                ShowInfo(L"检查云端状态失败", hstring(Utf8ToWide(acctInfo.errorMessage)), InfoBarSeverity::Warning);
+            co_return false;
+        }
+
+        if (!acctInfo.email.empty() && acctInfo.email != m_settings.syncAccountEmail)
+            m_settings.syncAccountEmail = acctInfo.email;
+
+        int64_t lastResetAt = m_settings.GetLastHandledResetAt(serverUrl, m_settings.syncAccountEmail);
+        bool resetTriggered = SyncService::ShouldApplyGlobalLockReset(
+            acctInfo.lockMode, acctInfo.lockResetAt, lastResetAt, m_settings.localLockSetAt);
+
+        if (resetTriggered)
+        {
+            bool synced = co_await EnsureSyncPasswordAndSyncAsync(
+                acctInfo.hasVault,
+                acctInfo.lockMode,
+                /*silent=*/true,
+                /*allowDowngrade=*/true,
+                {},
+                {},
+                false,
+                /*preverifiedRemote=*/true,
+                acctInfo.lockResetAt);
+            co_return synced;
+        }
+
+        if (acctInfo.lockMode == SyncLockMode::None && acctInfo.lockResetAt > 0 && acctInfo.lockResetAt > lastResetAt && !m_settings.IsSecurityActive())
+        {
+            // Device already unlocked: quietly record reset timestamp & updated vault_key without disturbing the user
+            m_settings.SetLastHandledResetAt(acctInfo.lockResetAt, serverUrl, m_settings.syncAccountEmail);
+            m_settings.syncRemoteLockMode = 0;
+            m_settings.syncRemoteLockRequired = false;
+            m_vault.SaveSettings(m_settings);
+            if (credUpdated) SaveSyncCreds();
+            SyncCloudControls();
+            co_return false;
+        }
+
+        if (!silent)
+        {
+            ShowInfo(
+                L"云端尚未重置",
+                L"尚未检测到网页端「重置同步与应用锁密码」记录，请确认已在浏览器完成重置",
+                InfoBarSeverity::Informational);
+        }
+        co_return false;
+    }
+
+    Windows::Foundation::IAsyncOperation<bool> MainWindow::ProbeAndHandleGlobalResetWhileLockedAsync(
+        bool allowInteractiveOAuth,
+        bool silent)
+    {
+        if (!m_isLocked) co_return false;
+        if (!m_settings.syncEnabled && m_settings.syncAccountEmail.empty()) co_return false;
+
+        std::string serverUrl = ResolveActiveSyncServerUrl();
+        if (serverUrl.empty()) co_return false;
+
+        auto lifetime = get_strong();
+        auto uiDispatcher = DispatcherQueue();
+
+        bool isSelfHosted = (m_settings.syncProviderMode == static_cast<int>(SyncProviderMode::SelfHosted));
+        SyncAuthMode authMode = (isSelfHosted && m_settings.syncAuthMode == static_cast<int>(SyncAuthMode::ApiKey))
+            ? SyncAuthMode::ApiKey
+            : SyncAuthMode::WebOAuth;
+        std::string clientId = isSelfHosted
+            ? (m_settings.syncOAuthClientId.empty() ? std::string(SyncConfig::kDefaultSelfHostedClientId) : m_settings.syncOAuthClientId)
+            : std::string(SyncConfig::kOfficialOAuthClientId);
+        std::string devId = m_settings.syncDeviceId;
+        std::string expectedEmail = m_settings.syncAccountEmail;
+        VaultStorage vaultCopy(m_vault.GetStorageDir());
+
+        SyncCredentials probeCred;
+        SyncAccountInfo acctInfo;
+        bool hasCred = false;
+        bool credUpdated = false;
+
+        co_await resume_background();
+        hasCred = vaultCopy.LoadSyncCredentials(probeCred);
+        if (hasCred && probeCred.HasAuthMaterial())
+        {
+            acctInfo = SyncService::VerifyConnection(serverUrl, authMode, probeCred, clientId, devId, credUpdated, true);
+        }
+        co_await wil::resume_foreground(uiDispatcher);
+
+        if (!m_isLocked)
+        {
+            probeCred.ClearSecure();
+            co_return false;
+        }
+
+        bool needInteractiveLogin = (!hasCred || !probeCred.HasAuthMaterial() || acctInfo.status == SyncStatus::AuthFailed);
+        if (needInteractiveLogin)
+        {
+            if (acctInfo.status == SyncStatus::AuthFailed)
+            {
+                // Clean up revoked token state
+                if (!m_isLocked || m_settings.LocalSyncLockMode() != SyncLockMode::AppPassword)
+                    m_vault.ClearSyncCredentials();
+                m_settings.syncEnabled = false;
+                m_vault.SaveSettings(m_settings);
+            }
+            if (!allowInteractiveOAuth)
+            {
+                probeCred.ClearSecure();
+                co_return false;
+            }
+            if (authMode != SyncAuthMode::WebOAuth)
+            {
+                probeCred.ClearSecure();
+                if (!silent)
+                {
+                    LockErrorText().Text(L"API Key 模式需本地输入原密码解锁，无法在锁屏页通过网页登录校验");
+                    LockErrorText().Visibility(Visibility::Visible);
+                }
+                co_return false;
+            }
+
+            m_oauthCancelFlag = std::make_shared<std::atomic<bool>>(false);
+            auto cancelFlag = m_oauthCancelFlag;
+            LockErrorText().Text(L"请在打开的浏览器窗口中登录原云同步账号以确认重置...");
+            LockErrorText().Visibility(Visibility::Visible);
+
+            OAuthLoginResult oauthRes;
+            co_await resume_background();
+            oauthRes = SyncService::RunWebOAuthLogin(serverUrl, clientId, devId, cancelFlag.get(), 180);
+            co_await wil::resume_foreground(uiDispatcher);
+            m_oauthCancelFlag.reset();
+
+            if (HWND hwnd = GetHwnd())
+                SetForegroundWindow(hwnd);
+
+            if (!m_isLocked)
+            {
+                oauthRes.credentials.ClearSecure();
+                co_return false;
+            }
+            if (oauthRes.status != SyncStatus::Ok)
+            {
+                oauthRes.credentials.ClearSecure();
+                if (!silent)
+                {
+                    LockErrorText().Text(hstring(Utf8ToWide(oauthRes.errorMessage.empty() ? "浏览器登录未完成" : oauthRes.errorMessage)));
+                    LockErrorText().Visibility(Visibility::Visible);
+                }
+                co_return false;
+            }
+
+            probeCred = std::move(oauthRes.credentials);
+            acctInfo = std::move(oauthRes.accountInfo);
+            credUpdated = true;
+        }
+
+        if (acctInfo.status != SyncStatus::Ok)
+        {
+            probeCred.ClearSecure();
+            if (!silent)
+            {
+                LockErrorText().Text(hstring(Utf8ToWide(acctInfo.errorMessage)));
+                LockErrorText().Visibility(Visibility::Visible);
+            }
+            co_return false;
+        }
+
+        if (!expectedEmail.empty() && !acctInfo.email.empty() &&
+            ToLowerUtf8(expectedEmail) != ToLowerUtf8(acctInfo.email))
+        {
+            probeCred.ClearSecure();
+            if (!silent)
+            {
+                LockErrorText().Text(hstring(L"登录账号不匹配，请使用原绑定账号 " + Utf8ToWide(expectedEmail) + L" 验证"));
+                LockErrorText().Visibility(Visibility::Visible);
+            }
+            co_return false;
+        }
+
+        std::string activeEmail = !acctInfo.email.empty() ? acctInfo.email : expectedEmail;
+        int64_t lastResetAt = m_settings.GetLastHandledResetAt(serverUrl, activeEmail);
+        if (!SyncService::ShouldApplyGlobalLockReset(acctInfo.lockMode, acctInfo.lockResetAt, lastResetAt, m_settings.localLockSetAt))
+        {
+            probeCred.ClearSecure();
+            if (!silent)
+            {
+                LockErrorText().Text(L"云端尚未开启「全平台关闭应用锁」重置，请先在网页端完成 /forget 操作");
+                LockErrorText().Visibility(Visibility::Visible);
+            }
+            co_return false;
+        }
+
+        // Valid global lock reset confirmed for the bound account -> fetch remote vault with new vault_key & unlock!
+        std::vector<OtpAccount> localAccs;
+        std::vector<DeletedAccountTombstone> localTombs;
+        bool localReadable = vaultCopy.LoadVaultData(localAccs, localTombs);
+
+        SyncVaultOptions opts;
+        opts.localDeviceLockMode = localReadable ? m_settings.LocalSyncLockMode() : SyncLockMode::None;
+        opts.knownRemoteLockMode = m_settings.RemoteSyncLockMode();
+        opts.knownRevision = m_settings.syncLastRevision;
+        opts.localLockSetAt = localReadable ? m_settings.localLockSetAt : 0;
+        opts.lastHandledResetAt = lastResetAt;
+        opts.allowDowngrade = true;
+
+        bool syncCredUpdated = false;
+        SyncVaultResult syncRes;
+        co_await resume_background();
+        syncRes = SyncService::SyncVault(
+            serverUrl, authMode, probeCred, clientId, devId,
+            opts, localAccs, localTombs, syncCredUpdated);
+        for (auto& a : localAccs) a.ClearSecure();
+        co_await wil::resume_foreground(uiDispatcher);
+
+        if (!m_isLocked)
+        {
+            probeCred.ClearSecure();
+            co_return false;
+        }
+
+        if (syncRes.status != SyncStatus::Ok)
+        {
+            probeCred.ClearSecure();
+            if (!silent)
+            {
+                LockErrorText().Text(hstring(Utf8ToWide(syncRes.errorMessage.empty() ? "同步解密云端密钥库失败" : syncRes.errorMessage)));
+                LockErrorText().Visibility(Visibility::Visible);
+            }
+            co_return false;
+        }
+
+        m_accounts = std::move(syncRes.mergedAccounts);
+        m_tombstones = std::move(syncRes.mergedTombstones);
+        m_syncCred.ClearSecure();
+        m_syncCred = std::move(probeCred);
+
+        m_settings.syncEnabled = true;
+        if (!activeEmail.empty())
+            m_settings.syncAccountEmail = activeEmail;
+        m_settings.syncLastRevision = syncRes.newRevision;
+        m_settings.syncLastTime = GetCurrentUnixTimeSeconds();
+        m_settings.SetLastHandledResetAt(std::max(acctInfo.lockResetAt, syncRes.remoteLockResetAt), serverUrl, activeEmail);
+
+        ApplyLocalLockStateDisabled();
+
+        m_isLocked = false;
+        m_unlockBusy = false;
+        m_pendingInitialHelloPrompt = false;
+        m_failedUnlockCount = 0;
+        m_unlockLockoutUntil = {};
+        RecordUserActivity();
+
+        LockPasswordBox().Password(L"");
+        LockErrorText().Text(L"");
+        LockErrorText().Visibility(Visibility::Collapsed);
+        ::Lan2FA::UI::FluentMotion::ResetVisual(LockCardBorder());
+        LockScreenOverlay().Visibility(Visibility::Collapsed);
+        NavView().Visibility(Visibility::Visible);
+        SearchBox().Visibility(Visibility::Visible);
+
+        SyncSecurityControls();
+        SyncCloudControls();
+        RefreshFilteredAccounts();
+        UpdateIdleLockTimer();
+
+        if (m_isLoaded)
+        {
+            ::Lan2FA::UI::FluentMotion::AnimatePageEntrance(NavView(), 16.0f, 240);
+            ::Lan2FA::UI::FluentMotion::AnimateOpacity(SearchBox(), 0.0f, 1.0f, 180);
+        }
+        NavView().Focus(FocusState::Programmatic);
+        ShowInfo(L"全平台应用锁已关闭", L"已在其他端重置安全设置，全平台应用锁已关闭", InfoBarSeverity::Informational);
+        co_return true;
     }
 
     fire_and_forget MainWindow::SyncConnect_Click(IInspectable const&, RoutedEventArgs const&)
@@ -2523,14 +3052,31 @@ namespace winrt::Lan2FA::implementation
             acctInfo = std::move(oauthRes.accountInfo);
         }
 
+        std::string prevEmail = m_settings.syncAccountEmail;
+        int64_t prevRev = m_settings.syncLastRevision;
+        bool hadOrphanReauth = !prevEmail.empty() && prevRev > 0 && m_accounts.empty() && m_tombstones.empty();
+
         m_syncCred.ClearSecure();
         m_syncCred = std::move(newCred);
         m_settings.syncServerUrl = isSelfHosted ? serverUrl : m_settings.syncServerUrl;
-        m_settings.syncAccountEmail = !acctInfo.email.empty() ? acctInfo.email : acctInfo.displayName;
+        if (!acctInfo.email.empty())
+            m_settings.syncAccountEmail = acctInfo.email;
+        else if (!acctInfo.displayName.empty())
+            m_settings.syncAccountEmail = acctInfo.displayName;
         m_settings.syncRemoteLockMode = static_cast<int>(acctInfo.lockMode);
         m_settings.syncRemoteLockRequired = acctInfo.lockRequired;
 
-        bool ok = co_await EnsureSyncPasswordAndSyncAsync(acctInfo.hasVault, acctInfo.lockMode, false);
+        bool allowOrphanReset = hadOrphanReauth && (acctInfo.lockMode == SyncLockMode::None) && m_settings.IsSecurityActive();
+        bool ok = co_await EnsureSyncPasswordAndSyncAsync(
+            acctInfo.hasVault,
+            acctInfo.lockMode,
+            false,
+            /*allowDowngrade=*/allowOrphanReset,
+            {},
+            {},
+            false,
+            /*preverifiedRemote=*/true,
+            allowOrphanReset ? std::max<int64_t>(acctInfo.lockResetAt, m_settings.localLockSetAt) : acctInfo.lockResetAt);
         if (ok)
         {
             m_settings.syncEnabled = true;
@@ -2557,7 +3103,9 @@ namespace winrt::Lan2FA::implementation
         bool allowDowngrade,
         std::string overrideDecryptSecret,
         std::string overrideEncryptSecret,
-        bool forcePush)
+        bool forcePush,
+        bool preverifiedRemote,
+        int64_t knownRemoteLockResetAt)
     {
         auto lifetime = get_strong();
         auto uiDispatcher = DispatcherQueue();
@@ -2591,16 +3139,104 @@ namespace winrt::Lan2FA::implementation
             ? (m_settings.syncOAuthClientId.empty() ? std::string(SyncConfig::kDefaultSelfHostedClientId) : m_settings.syncOAuthClientId)
             : std::string(SyncConfig::kOfficialOAuthClientId);
 
+        int64_t latestRemoteLockResetAt = knownRemoteLockResetAt;
+        bool forcePreflight = false;
         std::wstring errBanner;
-        for (int pass = 0; pass < 4; ++pass)
+
+        for (int pass = 0; pass < 10; ++pass)
         {
             SyncLockMode localLockMode = m_settings.LocalSyncLockMode();
-            SyncLockMode effectiveLockMode = allowDowngrade
-                ? localLockMode
+            int64_t lastResetAt = m_settings.GetLastHandledResetAt(serverUrl, m_settings.syncAccountEmail);
+            bool globalResetActive = SyncService::ShouldApplyGlobalLockReset(
+                remoteLockMode, latestRemoteLockResetAt, lastResetAt, m_settings.localLockSetAt);
+
+            SyncLockMode effectiveLockMode = (globalResetActive || allowDowngrade)
+                ? (globalResetActive ? SyncLockMode::None : localLockMode)
                 : MaxSyncLockMode(localLockMode, remoteLockMode);
 
+            bool needPasswordUi = false;
+            if (effectiveLockMode == SyncLockMode::AppPassword)
+                needPasswordUi = overrideEncryptSecret.empty() && !m_syncCred.HasSyncPassword();
+            else if (effectiveLockMode == SyncLockMode::SyncPassword)
+            {
+                if (remoteHasVault && remoteLockMode == SyncLockMode::AppPassword)
+                    needPasswordUi = (overrideDecryptSecret.empty() && !m_syncCred.HasSyncPassword()) || overrideEncryptSecret.empty();
+                else
+                {
+                    bool creatingNew = (!remoteHasVault || remoteLockMode != SyncLockMode::SyncPassword);
+                    bool hasKey = !overrideEncryptSecret.empty() ||
+                                  (!creatingNew && m_syncCred.HasSyncPassword()) ||
+                                  (creatingNew && m_syncCred.HasSyncPassword() && (remoteLockMode == SyncLockMode::SyncPassword || (!remoteHasVault && remoteLockMode == SyncLockMode::None)));
+                    needPasswordUi = !hasKey;
+                }
+            }
+
+            // Before prompting user for any password (or when user requested a cloud reset recheck),
+            // probe /api/v1/auth/verify first so /forget resets never get blocked behind stale local lock prompts.
+            if (forcePreflight || (!preverifiedRemote && pass == 0 && needPasswordUi))
+            {
+                bool wasUserRecheck = forcePreflight;
+                forcePreflight = false;
+                preverifiedRemote = true;
+
+                m_syncBusy = true;
+                SyncCloudControls();
+
+                std::string devId = m_settings.syncDeviceId;
+                SyncCredentials credCopy = m_syncCred;
+                bool credUpdated = false;
+                co_await resume_background();
+                auto acctInfo = SyncService::VerifyConnection(serverUrl, authMode, credCopy, clientId, devId, credUpdated, true);
+                co_await wil::resume_foreground(uiDispatcher);
+                m_syncBusy = false;
+
+                if (credUpdated)
+                {
+                    m_syncCred.accessToken = credCopy.accessToken;
+                    m_syncCred.refreshToken = credCopy.refreshToken;
+                    m_syncCred.tokenExpiresAt = credCopy.tokenExpiresAt;
+                    if (!credCopy.vaultKey.empty())
+                        m_syncCred.vaultKey = credCopy.vaultKey;
+                }
+                credCopy.ClearSecure();
+                SyncCloudControls();
+
+                if (acctInfo.status == SyncStatus::AuthFailed)
+                {
+                    wipeOverrides();
+                    HandleSyncAuthRevoked(silent);
+                    co_return false;
+                }
+                if (acctInfo.status != SyncStatus::Ok)
+                {
+                    wipeOverrides();
+                    if (!silent) ShowInfo(L"云同步检查失败", hstring(Utf8ToWide(acctInfo.errorMessage)), InfoBarSeverity::Error);
+                    co_return false;
+                }
+
+                if (!acctInfo.email.empty())
+                    m_settings.syncAccountEmail = acctInfo.email;
+                remoteHasVault = acctInfo.hasVault;
+                remoteLockMode = acctInfo.lockMode;
+                latestRemoteLockResetAt = std::max(latestRemoteLockResetAt, acctInfo.lockResetAt);
+                m_settings.syncRemoteLockMode = static_cast<int>(acctInfo.lockMode);
+                m_settings.syncRemoteLockRequired = acctInfo.lockRequired;
+
+                lastResetAt = m_settings.GetLastHandledResetAt(serverUrl, m_settings.syncAccountEmail);
+                globalResetActive = SyncService::ShouldApplyGlobalLockReset(
+                    remoteLockMode, latestRemoteLockResetAt, lastResetAt, m_settings.localLockSetAt);
+                effectiveLockMode = (globalResetActive || allowDowngrade)
+                    ? (globalResetActive ? SyncLockMode::None : localLockMode)
+                    : MaxSyncLockMode(localLockMode, remoteLockMode);
+
+                if (wasUserRecheck && !globalResetActive)
+                {
+                    errBanner = L"云端尚未检测到安全重置记录，请确认已在浏览器完成操作";
+                }
+            }
+
             // Lock mode prompt rules:
-            // 1. None (no App Lock enabled on any device): NEVER prompt for any password!
+            // 1. None (or /forget global lock reset triggered): NEVER prompt for any password!
             // 2. AppPassword (App Lock with password, no Windows Hello anywhere): prompt once for App Lock Password.
             // 3. SyncPassword (Windows Hello enabled on any device): prompt once to set/verify dedicated Sync Password.
             if (effectiveLockMode == SyncLockMode::AppPassword)
@@ -2617,6 +3253,7 @@ namespace winrt::Lan2FA::implementation
                         : L"已在某端开启应用锁，请输入应用锁密码。";
 
                     m_dialogOpen = true;
+                    bool checkCloudReset = false;
                     std::string enteredPw;
                     bool pwOk = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                         RootGrid().XamlRoot(),
@@ -2629,8 +3266,17 @@ namespace winrt::Lan2FA::implementation
                         L"应用锁密码",
                         verifyAgainstLocal ? m_settings.passwordSaltHex : std::string{},
                         verifyAgainstLocal ? m_settings.passwordHashHex : std::string{},
-                        m_settings.passwordKdfIterations);
+                        m_settings.passwordKdfIterations,
+                        serverUrl,
+                        &checkCloudReset);
                     m_dialogOpen = false;
+                    if (checkCloudReset)
+                    {
+                        wipeOverrides();
+                        forcePreflight = true;
+                        errBanner.clear();
+                        continue;
+                    }
                     if (!pwOk || enteredPw.empty())
                     {
                         wipeOverrides();
@@ -2660,6 +3306,7 @@ namespace winrt::Lan2FA::implementation
                         {
                             if (silent || m_dialogOpen) { wipeOverrides(); co_return false; }
                             m_dialogOpen = true;
+                            bool checkCloudReset = false;
                             std::string existingAppPw;
                             bool appOk = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                                 RootGrid().XamlRoot(),
@@ -2669,8 +3316,20 @@ namespace winrt::Lan2FA::implementation
                                 L"请先输入应用锁密码，然后设置同步密码。",
                                 hstring(errBanner),
                                 existingAppPw,
-                                L"应用锁密码");
+                                L"应用锁密码",
+                                {},
+                                {},
+                                SecurityService::kLegacyPbkdf2Iterations,
+                                serverUrl,
+                                &checkCloudReset);
                             m_dialogOpen = false;
+                            if (checkCloudReset)
+                            {
+                                wipeOverrides();
+                                forcePreflight = true;
+                                errBanner.clear();
+                                continue;
+                            }
                             if (!appOk || existingAppPw.empty())
                             {
                                 wipeOverrides();
@@ -2725,6 +3384,7 @@ namespace winrt::Lan2FA::implementation
                             : L"请输入同步密码";
 
                         m_dialogOpen = true;
+                        bool checkCloudReset = false;
                         std::string enteredPw;
                         bool pwOk = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                             RootGrid().XamlRoot(),
@@ -2734,8 +3394,20 @@ namespace winrt::Lan2FA::implementation
                             subtitle,
                             hstring(errBanner),
                             enteredPw,
-                            L"同步密码");
+                            L"同步密码",
+                            {},
+                            {},
+                            SecurityService::kLegacyPbkdf2Iterations,
+                            creatingNew ? std::string{} : serverUrl,
+                            creatingNew ? nullptr : &checkCloudReset);
                         m_dialogOpen = false;
+                        if (checkCloudReset)
+                        {
+                            wipeOverrides();
+                            forcePreflight = true;
+                            errBanner.clear();
+                            continue;
+                        }
                         if (!pwOk || enteredPw.empty())
                         {
                             wipeOverrides();
@@ -2764,6 +3436,8 @@ namespace winrt::Lan2FA::implementation
             syncOpts.localDeviceLockMode = localLockMode;
             syncOpts.knownRemoteLockMode = m_settings.RemoteSyncLockMode();
             syncOpts.knownRevision = m_settings.syncLastRevision;
+            syncOpts.localLockSetAt = (globalResetActive || allowDowngrade) ? 0 : m_settings.localLockSetAt;
+            syncOpts.lastHandledResetAt = m_settings.GetLastHandledResetAt(serverUrl, m_settings.syncAccountEmail);
             syncOpts.allowDowngrade = allowDowngrade;
             syncOpts.forcePush = forcePush;
             syncOpts.overrideDecryptSecret = overrideDecryptSecret;
@@ -2792,12 +3466,23 @@ namespace winrt::Lan2FA::implementation
             }
             credCopy.ClearSecure();
 
+            if (syncRes.remoteLockResetAt > latestRemoteLockResetAt)
+                latestRemoteLockResetAt = syncRes.remoteLockResetAt;
+
+            if (syncRes.status == SyncStatus::AuthFailed)
+            {
+                wipeOverrides();
+                HandleSyncAuthRevoked(silent);
+                co_return false;
+            }
+
             if (syncRes.status == SyncStatus::SyncPasswordRequired)
             {
                 // Server reports a higher lock mode than cached locally -> prompt the right dialog on next pass
                 remoteLockMode = syncRes.remoteLockMode;
                 remoteHasVault = syncRes.remoteHasVault;
                 allowDowngrade = false;
+                preverifiedRemote = true;
                 SyncCloudControls();
                 if (silent) { wipeOverrides(); co_return false; }
                 continue;
@@ -2811,6 +3496,7 @@ namespace winrt::Lan2FA::implementation
                 remoteLockMode = SyncLockMode::AppPassword;
                 remoteHasVault = true;
                 allowDowngrade = false;
+                preverifiedRemote = true;
                 SyncCloudControls();
                 if (silent) { wipeOverrides(); co_return false; }
                 continue;
@@ -2821,14 +3507,13 @@ namespace winrt::Lan2FA::implementation
                 remoteHasVault = true;
                 remoteLockMode = syncRes.remoteLockMode;
                 allowDowngrade = false;
+                preverifiedRemote = true;
 
                 if (!overrideDecryptSecret.empty())
                 {
                     SecureZeroMemory(overrideDecryptSecret.data(), overrideDecryptSecret.size());
                     overrideDecryptSecret.clear();
-                    errBanner = (remoteLockMode == SyncLockMode::AppPassword)
-                        ? L"密码错误，请重新输入"
-                        : L"密码错误，请重新输入";
+                    errBanner = L"密码错误，请重新输入";
                 }
                 else
                 {
@@ -2855,7 +3540,12 @@ namespace winrt::Lan2FA::implementation
                 co_return false;
             }
 
-            // Success! Persist active encryption key for the resulting cloud lock mode
+            // Success! Persist active encryption key / reset timestamps & auto-downgrade local lock if /forget triggered
+            bool appliedGlobalDowngrade =
+                syncRes.localLockAutoDisabled ||
+                (globalResetActive && localLockMode != SyncLockMode::None && syncRes.remoteLockMode == SyncLockMode::None) ||
+                (allowDowngrade && !forcePush && syncRes.remoteLockMode == SyncLockMode::None && m_settings.IsSecurityActive());
+
             if (syncRes.remoteLockMode == SyncLockMode::None)
             {
                 if (!m_syncCred.syncPassword.empty())
@@ -2872,6 +3562,11 @@ namespace winrt::Lan2FA::implementation
             }
             wipeOverrides();
 
+            if (syncRes.remoteLockResetAt > 0)
+                m_settings.SetLastHandledResetAt(syncRes.remoteLockResetAt, serverUrl, m_settings.syncAccountEmail);
+            else if (latestRemoteLockResetAt > 0 && syncRes.remoteLockMode == SyncLockMode::None)
+                m_settings.SetLastHandledResetAt(latestRemoteLockResetAt, serverUrl, m_settings.syncAccountEmail);
+
             m_settings.syncLastRevision = syncRes.newRevision;
             m_settings.syncLastTime = GetCurrentUnixTimeSeconds();
             m_settings.syncRemoteLockMode = static_cast<int>(syncRes.remoteLockMode);
@@ -2881,20 +3576,34 @@ namespace winrt::Lan2FA::implementation
             {
                 m_accounts = std::move(syncRes.mergedAccounts);
                 m_tombstones = std::move(syncRes.mergedTombstones);
-                SaveVault();
-                RefreshFilteredAccounts();
             }
 
-            m_vault.SaveSettings(m_settings);
-            SaveSyncCreds();
-            SyncCloudControls();
-
-            if (!silent)
+            if (appliedGlobalDowngrade)
             {
-                hstring msg = syncRes.localChanged
-                    ? hstring(L"已合并 · 共 " + std::to_wstring(m_accounts.size()) + L" 个账户")
-                    : (syncRes.pushedToCloud ? L"已上传至云端" : L"已是最新状态");
-                ShowInfo(L"云同步完成", msg, InfoBarSeverity::Success);
+                ApplyLocalLockStateDisabled();
+                SyncSecurityControls();
+                SyncCloudControls();
+                if (syncRes.localChanged) RefreshFilteredAccounts();
+                ShowInfo(L"全平台应用锁已关闭", L"已在其他端重置安全设置，全平台应用锁已关闭", InfoBarSeverity::Informational);
+            }
+            else
+            {
+                if (syncRes.localChanged)
+                {
+                    SaveVault();
+                    RefreshFilteredAccounts();
+                }
+                m_vault.SaveSettings(m_settings);
+                SaveSyncCreds();
+                SyncCloudControls();
+
+                if (!silent)
+                {
+                    hstring msg = syncRes.localChanged
+                        ? hstring(L"已合并 · 共 " + std::to_wstring(m_accounts.size()) + L" 个账户")
+                        : (syncRes.pushedToCloud ? L"已上传至云端" : L"已是最新状态");
+                    ShowInfo(L"云同步完成", msg, InfoBarSeverity::Success);
+                }
             }
             co_return true;
         }
@@ -3016,10 +3725,25 @@ namespace winrt::Lan2FA::implementation
             credCopy.ClearSecure();
             SyncCloudControls();
 
+            if (acctInfo.status == SyncStatus::AuthFailed)
+            {
+                wipeLocals();
+                HandleSyncAuthRevoked(false);
+                co_return;
+            }
             if (acctInfo.status != SyncStatus::Ok)
             {
                 wipeLocals();
                 co_return;
+            }
+
+            if (acctInfo.lockMode == SyncLockMode::None && acctInfo.lockResetAt > 0)
+            {
+                m_settings.SetLastHandledResetAt(acctInfo.lockResetAt, serverUrl, m_settings.syncAccountEmail);
+                m_settings.syncRemoteLockMode = 0;
+                m_settings.syncRemoteLockRequired = false;
+                m_vault.SaveSettings(m_settings);
+                if (credUpdated) SaveSyncCreds();
             }
 
             SyncLockMode desiredMode = MaxSyncLockMode(localMode, acctInfo.otherDevicesLockMode);
@@ -3040,7 +3764,7 @@ namespace winrt::Lan2FA::implementation
                     wipeLocals();
                     co_await EnsureSyncPasswordAndSyncAsync(
                         acctInfo.hasVault, acctInfo.lockMode, false, /*allowDowngrade=*/true,
-                        std::move(oldDecrypt), std::move(vk), /*forcePush=*/true);
+                        std::move(oldDecrypt), std::move(vk), /*forcePush=*/true, /*preverifiedRemote=*/true, acctInfo.lockResetAt);
                     co_return;
                 }
                 wipeLocals();
@@ -3053,6 +3777,7 @@ namespace winrt::Lan2FA::implementation
                 if (targetAppPw.empty() && !m_dialogOpen)
                 {
                     m_dialogOpen = true;
+                    bool checkCloudReset = false;
                     bool okPw = co_await ::Lan2FA::UI::ShowSyncPasswordDialogAsync(
                         RootGrid().XamlRoot(),
                         DispatcherQueue(),
@@ -3064,8 +3789,16 @@ namespace winrt::Lan2FA::implementation
                         L"应用锁密码",
                         m_settings.passwordSaltHex,
                         m_settings.passwordHashHex,
-                        m_settings.passwordKdfIterations);
+                        m_settings.passwordKdfIterations,
+                        serverUrl,
+                        &checkCloudReset);
                     m_dialogOpen = false;
+                    if (checkCloudReset)
+                    {
+                        wipeLocals();
+                        co_await CheckAndApplyCloudLockResetAsync(false);
+                        co_return;
+                    }
                     if (!okPw) targetAppPw.clear();
                 }
                 if (!targetAppPw.empty())
@@ -3074,7 +3807,7 @@ namespace winrt::Lan2FA::implementation
                     wipeLocals();
                     co_await EnsureSyncPasswordAndSyncAsync(
                         acctInfo.hasVault, acctInfo.lockMode, false, /*allowDowngrade=*/true,
-                        std::move(oldDecrypt), std::move(targetAppPw), /*forcePush=*/true);
+                        std::move(oldDecrypt), std::move(targetAppPw), /*forcePush=*/true, /*preverifiedRemote=*/true, acctInfo.lockResetAt);
                     co_return;
                 }
             }
@@ -3097,7 +3830,11 @@ namespace winrt::Lan2FA::implementation
             co_return;
         SyncLockMode effMode = m_settings.EffectiveSyncLockMode();
         if (effMode != SyncLockMode::None && !m_syncCred.HasSyncPassword())
+        {
+            // Silently check if remote /forget cleared the lock, without popping any password prompt
+            co_await CheckAndApplyCloudLockResetAsync(true);
             co_return;
+        }
         co_await EnsureSyncPasswordAndSyncAsync(true, m_settings.RemoteSyncLockMode(), true);
     }
 
@@ -3150,10 +3887,18 @@ namespace winrt::Lan2FA::implementation
 
         if (m_settings.IsSecurityActive())
         {
+            bool checkCloudReset = false;
+            std::string forgetUrl = ResolveActiveSyncServerUrl();
             m_dialogOpen = true;
             bool verified = co_await ::Lan2FA::UI::ShowVerifyIdentityDialogAsync(
-                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以修改云同步密码");
+                RootGrid().XamlRoot(), GetHwnd(), DispatcherQueue(), m_settings, L"验证身份以修改云同步密码",
+                nullptr, false, forgetUrl, &checkCloudReset);
             m_dialogOpen = false;
+            if (checkCloudReset)
+            {
+                co_await CheckAndApplyCloudLockResetAsync(false);
+                co_return;
+            }
             if (!verified) co_return;
         }
 
@@ -3241,6 +3986,20 @@ namespace winrt::Lan2FA::implementation
             SaveSyncCreds();
             SyncCloudControls();
             ShowInfo(L"同步密码已更新", L"", InfoBarSeverity::Success);
+        }
+        else if (pushRes.status == SyncStatus::AuthFailed)
+        {
+            if (!oldPw.empty()) SecureZeroMemory(oldPw.data(), oldPw.size());
+            HandleSyncAuthRevoked(false);
+        }
+        else if (pushRes.httpStatus == 409)
+        {
+            // Revision bumped (e.g. concurrent web /forget reset or another client's push) -> converge via full sync
+            if (!m_syncCred.syncPassword.empty())
+                SecureZeroMemory(m_syncCred.syncPassword.data(), m_syncCred.syncPassword.size());
+            m_syncCred.syncPassword = std::move(oldPw);
+            SyncCloudControls();
+            co_await EnsureSyncPasswordAndSyncAsync(true, m_settings.RemoteSyncLockMode(), false);
         }
         else
         {

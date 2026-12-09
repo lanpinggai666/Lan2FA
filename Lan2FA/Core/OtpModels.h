@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,6 +55,7 @@ namespace Lan2FA::Core
         }
 
         std::string DedupKey() const;
+        void ClearSecure();
     };
 
     struct DeletedAccountTombstone
@@ -87,14 +89,22 @@ namespace Lan2FA::Core
     }
 
     // Stored ONLY encrypted inside DPAPI-protected sync_cred.dat (never in plaintext settings.json)
+    // Note: syncPassword is held ONLY in RAM during an unlocked session and NEVER persisted to disk.
     struct SyncCredentials
     {
         std::string accessToken;
         std::string refreshToken;
         int64_t tokenExpiresAt = 0;
         std::string apiKey;
-        std::string syncPassword; // Cached App Lock Password (AppPassword mode) or Sync Password (SyncPassword mode)
+        std::string syncPassword; // In-memory session cache only (AppPassword or SyncPassword mode); never written to disk
         std::string vaultKey;     // Per-account 256-bit key provided over TLS ONLY when lock_mode == "none"
+
+        SyncCredentials() = default;
+        SyncCredentials(const SyncCredentials&) = default;
+        SyncCredentials& operator=(const SyncCredentials&) = default;
+        SyncCredentials(SyncCredentials&&) noexcept = default;
+        SyncCredentials& operator=(SyncCredentials&&) noexcept = default;
+        ~SyncCredentials() { ClearSecure(); }
 
         bool HasAuthMaterial() const { return !accessToken.empty() || !apiKey.empty(); }
         bool HasSyncPassword() const { return !syncPassword.empty(); }
@@ -116,6 +126,7 @@ namespace Lan2FA::Core
         bool useWindowsHello = false;
         std::string passwordSaltHex;
         std::string passwordHashHex;
+        uint32_t passwordKdfIterations = 200000; // Legacy default 200k; newly hashed passwords use 600k
         int autoLockMinutes = 0;       // 0 = launch only, -1 = on minimize, 1 / 5 / 15 = idle minutes
 
         // Optional E2EE Cloud Sync metadata (OFF by default; tokens & keys live in DPAPI sync_cred.dat)
@@ -131,6 +142,13 @@ namespace Lan2FA::Core
         int syncRemoteLockMode = 0;    // 0 = None, 1 = AppPassword, 2 = SyncPassword
         int64_t syncLastRevision = 0;
         int64_t syncLastTime = 0;
+        int64_t localLockSetAt = 0;    // Unix seconds when local lock / password / Windows Hello was actively set or changed (0 if disabled)
+        int64_t lastHandledResetAt = 0;// Most recent server lock_reset_at consumed for active account
+        std::map<std::string, int64_t> syncResetAtByAccount; // Per-account isolated last_handled_reset_at
+
+        std::string BuildSyncResetScopeKey(std::string_view serverUrlOverride = {}, std::string_view emailOverride = {}) const;
+        int64_t GetLastHandledResetAt(std::string_view serverUrlOverride = {}, std::string_view emailOverride = {}) const;
+        void SetLastHandledResetAt(int64_t ts, std::string_view serverUrlOverride = {}, std::string_view emailOverride = {});
 
         bool HasAppPassword() const
         {

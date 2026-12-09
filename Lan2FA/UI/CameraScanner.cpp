@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "UI/CameraScanner.h"
+#include "UI/Dialogs.h"
 #include "Core/OtpUriParser.h"
 #include "Core/QrService.h"
 #include <MemoryBuffer.h>
@@ -447,7 +448,9 @@ namespace Lan2FA::UI
             }
         });
 
+        RegisterActiveContentDialog(dialog);
         co_await dialog.ShowAsync();
+        UnregisterActiveContentDialog(dialog);
         state->closed.store(true);
         co_await stopCameraAsync();
 

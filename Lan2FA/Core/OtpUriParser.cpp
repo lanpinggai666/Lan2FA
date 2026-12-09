@@ -1,5 +1,12 @@
 #include "OtpUriParser.h"
 #include "Base32.h"
+#include "IconService.h"
+#include "JsonMini.h"
+#include "ProviderCatalog.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -7,7 +14,6 @@
 #include <cstdlib>
 #include <map>
 #include <sstream>
-#include <variant>
 
 namespace Lan2FA::Core
 {
@@ -106,285 +112,16 @@ namespace Lan2FA::Core
             buf.insert(buf.end(), data, data + len);
         }
 
-        // Minimal, complete, standards-compliant UTF-8 JSON value + parser
-        struct JsonValue;
-        using JsonArray = std::vector<JsonValue>;
-        using JsonObject = std::map<std::string, JsonValue>;
-
-        struct JsonValue
-        {
-            std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject> data{ nullptr };
-
-            bool IsNull() const { return std::holds_alternative<std::nullptr_t>(data); }
-            bool IsBool() const { return std::holds_alternative<bool>(data); }
-            bool IsNumber() const { return std::holds_alternative<double>(data); }
-            bool IsString() const { return std::holds_alternative<std::string>(data); }
-            bool IsArray() const { return std::holds_alternative<JsonArray>(data); }
-            bool IsObject() const { return std::holds_alternative<JsonObject>(data); }
-
-            const JsonObject& AsObject() const { return std::get<JsonObject>(data); }
-            const JsonArray& AsArray() const { return std::get<JsonArray>(data); }
-
-            std::string GetString(const std::string& key, const std::string& def = {}) const
-            {
-                if (!IsObject()) return def;
-                const auto& obj = AsObject();
-                auto it = obj.find(key);
-                if (it != obj.end() && it->second.IsString()) return std::get<std::string>(it->second.data);
-                return def;
-            }
-
-            int64_t GetInt(const std::string& key, int64_t def = 0) const
-            {
-                if (!IsObject()) return def;
-                const auto& obj = AsObject();
-                auto it = obj.find(key);
-                if (it == obj.end()) return def;
-                if (it->second.IsNumber()) return static_cast<int64_t>(std::llround(std::get<double>(it->second.data)));
-                if (it->second.IsString())
-                {
-                    try { return std::stoll(std::get<std::string>(it->second.data)); } catch (...) {}
-                }
-                return def;
-            }
-
-            bool GetBool(const std::string& key, bool def = false) const
-            {
-                if (!IsObject()) return def;
-                const auto& obj = AsObject();
-                auto it = obj.find(key);
-                if (it != obj.end() && it->second.IsBool()) return std::get<bool>(it->second.data);
-                return def;
-            }
-
-            const JsonValue* Find(const std::string& key) const
-            {
-                if (!IsObject()) return nullptr;
-                const auto& obj = AsObject();
-                auto it = obj.find(key);
-                return it != obj.end() ? &it->second : nullptr;
-            }
-        };
-
-        void AppendUtf8CodePoint(std::string& out, uint32_t cp)
-        {
-            if (cp <= 0x7Fu)
-            {
-                out.push_back(static_cast<char>(cp));
-            }
-            else if (cp <= 0x7FFu)
-            {
-                out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-            }
-            else if (cp <= 0xFFFFu)
-            {
-                out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-            }
-            else if (cp <= 0x10FFFFu)
-            {
-                out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-            }
-        }
-
-        struct JsonParser
-        {
-            std::string_view src;
-            size_t pos = 0;
-
-            void SkipWs()
-            {
-                while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n'))
-                    ++pos;
-            }
-
-            bool ParseHex4(uint16_t& out)
-            {
-                if (pos + 4 > src.size()) return false;
-                uint16_t val = 0;
-                for (int i = 0; i < 4; ++i)
-                {
-                    int h = HexVal(src[pos++]);
-                    if (h < 0) return false;
-                    val = static_cast<uint16_t>((val << 4) | h);
-                }
-                out = val;
-                return true;
-            }
-
-            std::optional<std::string> ParseString()
-            {
-                if (pos >= src.size() || src[pos] != '"') return std::nullopt;
-                ++pos;
-                std::string out;
-                while (pos < src.size())
-                {
-                    char c = src[pos++];
-                    if (c == '"') return out;
-                    if (c == '\\')
-                    {
-                        if (pos >= src.size()) return std::nullopt;
-                        char e = src[pos++];
-                        switch (e)
-                        {
-                        case '"': out.push_back('"'); break;
-                        case '\\': out.push_back('\\'); break;
-                        case '/': out.push_back('/'); break;
-                        case 'b': out.push_back('\b'); break;
-                        case 'f': out.push_back('\f'); break;
-                        case 'n': out.push_back('\n'); break;
-                        case 'r': out.push_back('\r'); break;
-                        case 't': out.push_back('\t'); break;
-                        case 'u':
-                        {
-                            uint16_t hi = 0;
-                            if (!ParseHex4(hi)) return std::nullopt;
-                            uint32_t cp = hi;
-                            if (hi >= 0xD800u && hi <= 0xDBFFu && pos + 2 <= src.size() && src[pos] == '\\' && src[pos + 1] == 'u')
-                            {
-                                pos += 2;
-                                uint16_t lo = 0;
-                                if (!ParseHex4(lo)) return std::nullopt;
-                                if (lo >= 0xDC00u && lo <= 0xDFFFu)
-                                    cp = 0x10000u + ((static_cast<uint32_t>(hi - 0xD800u) << 10) | static_cast<uint32_t>(lo - 0xDC00u));
-                            }
-                            AppendUtf8CodePoint(out, cp);
-                            break;
-                        }
-                        default: return std::nullopt;
-                        }
-                    }
-                    else
-                    {
-                        out.push_back(c);
-                    }
-                }
-                return std::nullopt;
-            }
-
-            std::optional<JsonValue> ParseValue(int depth = 0)
-            {
-                if (depth > 64) return std::nullopt;
-                SkipWs();
-                if (pos >= src.size()) return std::nullopt;
-                char c = src[pos];
-                if (c == '"')
-                {
-                    auto s = ParseString();
-                    if (!s) return std::nullopt;
-                    return JsonValue{ std::move(*s) };
-                }
-                if (c == '{')
-                {
-                    ++pos;
-                    JsonObject obj;
-                    SkipWs();
-                    if (pos < src.size() && src[pos] == '}') { ++pos; return JsonValue{ std::move(obj) }; }
-                    while (pos < src.size())
-                    {
-                        SkipWs();
-                        auto key = ParseString();
-                        if (!key) return std::nullopt;
-                        SkipWs();
-                        if (pos >= src.size() || src[pos] != ':') return std::nullopt;
-                        ++pos;
-                        auto val = ParseValue(depth + 1);
-                        if (!val) return std::nullopt;
-                        obj[std::move(*key)] = std::move(*val);
-                        SkipWs();
-                        if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                        if (pos < src.size() && src[pos] == '}') { ++pos; return JsonValue{ std::move(obj) }; }
-                        return std::nullopt;
-                    }
-                    return std::nullopt;
-                }
-                if (c == '[')
-                {
-                    ++pos;
-                    JsonArray arr;
-                    SkipWs();
-                    if (pos < src.size() && src[pos] == ']') { ++pos; return JsonValue{ std::move(arr) }; }
-                    while (pos < src.size())
-                    {
-                        auto val = ParseValue(depth + 1);
-                        if (!val) return std::nullopt;
-                        arr.push_back(std::move(*val));
-                        SkipWs();
-                        if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                        if (pos < src.size() && src[pos] == ']') { ++pos; return JsonValue{ std::move(arr) }; }
-                        return std::nullopt;
-                    }
-                    return std::nullopt;
-                }
-                if (src.substr(pos, 4) == "true") { pos += 4; return JsonValue{ true }; }
-                if (src.substr(pos, 5) == "false") { pos += 5; return JsonValue{ false }; }
-                if (src.substr(pos, 4) == "null") { pos += 4; return JsonValue{ nullptr }; }
-                if (c == '-' || (c >= '0' && c <= '9'))
-                {
-                    size_t start = pos;
-                    if (src[pos] == '-') ++pos;
-                    while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-                    if (pos < src.size() && src[pos] == '.')
-                    {
-                        ++pos;
-                        while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-                    }
-                    if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E'))
-                    {
-                        ++pos;
-                        if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) ++pos;
-                        while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-                    }
-                    std::string numStr(src.substr(start, pos - start));
-                    char* endPtr = nullptr;
-                    double d = std::strtod(numStr.c_str(), &endPtr);
-                    if (endPtr == numStr.c_str()) return std::nullopt;
-                    return JsonValue{ d };
-                }
-                return std::nullopt;
-            }
-        };
+        using JsonValue = JsonMini::Value;
+        using JsonArray = JsonMini::Array;
+        using JsonObject = JsonMini::Object;
 
         std::string EscapeJsonString(std::string_view s)
         {
-            std::string out;
-            out.reserve(s.size() + 8);
-            out.push_back('"');
-            for (unsigned char c : s)
-            {
-                switch (c)
-                {
-                case '"': out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b"; break;
-                case '\f': out += "\\f"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (c < 0x20u)
-                    {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                        out += buf;
-                    }
-                    else
-                    {
-                        out.push_back(static_cast<char>(c));
-                    }
-                    break;
-                }
-            }
-            out.push_back('"');
-            return out;
+            return JsonMini::EscapeString(s);
         }
 
-        std::optional<OtpAccount> AccountFromJsonEntry(const JsonValue& entry)
+        std::optional<OtpAccount> AccountFromJsonEntry(const JsonValue& entry, bool allowLocalIconCache)
         {
             if (!entry.IsObject()) return std::nullopt;
 
@@ -410,13 +147,19 @@ namespace Lan2FA::Core
             std::string secret = primary->GetString("secret");
             if (secret.empty()) secret = entry.GetString("secret");
             if (secret.empty()) secret = entry.GetString("secretBase32");
-            if (!Base32::IsValid(secret)) return std::nullopt;
+            if (!Base32::IsValid(secret))
+            {
+                if (!secret.empty()) SecureZeroMemory(secret.data(), secret.size());
+                return std::nullopt;
+            }
 
             OtpAccount acc;
             acc.id = entry.GetString("id");
             if (acc.id.empty()) acc.id = GenerateUuidV4();
 
             acc.secretBase32 = Base32::Normalize(secret);
+            SecureZeroMemory(secret.data(), secret.size());
+
             acc.issuer = entry.GetString("issuer");
             if (acc.issuer.empty() && primary != &entry) acc.issuer = primary->GetString("issuer");
             if (acc.issuer.empty()) acc.issuer = entry.GetString("name"); // 2FAS uses name for service title
@@ -443,10 +186,10 @@ namespace Lan2FA::Core
             acc.algorithm = StringToAlgorithm(algoStr);
 
             int64_t digits = primary->GetInt("digits", entry.GetInt("digits", acc.isSteam ? 5 : 6));
-            acc.digits = acc.isSteam ? 5 : std::clamp(static_cast<int>(digits), 4, 10);
+            acc.digits = acc.isSteam ? 5 : static_cast<int>(std::clamp<int64_t>(digits, 4, 10));
 
             int64_t period = primary->GetInt("period", entry.GetInt("period", 30));
-            acc.period = period > 0 ? static_cast<int>(period) : 30;
+            acc.period = (period >= 5 && period <= 3600) ? static_cast<int>(period) : 30;
 
             int64_t counter = primary->GetInt("counter", entry.GetInt("counter", 0));
             acc.counter = counter >= 0 ? static_cast<uint64_t>(counter) : 0;
@@ -454,9 +197,30 @@ namespace Lan2FA::Core
             acc.isFavorite = entry.GetBool("isFavorite", entry.GetBool("favorite", false));
             acc.group = entry.GetString("group");
             acc.colorHex = entry.GetString("colorHex");
-            acc.iconType = entry.GetString("iconType");
-            acc.iconValue = entry.GetString("iconValue");
-            acc.iconSourceUrl = entry.GetString("iconSourceUrl");
+
+            // Security: strictly validate icon metadata to prevent arbitrary path / UNC Net-NTLMv2 leaks
+            std::string rawIconType = ToLower(entry.GetString("iconType"));
+            std::string rawIconVal = entry.GetString("iconValue");
+            std::string rawIconUrl = entry.GetString("iconSourceUrl");
+            if (rawIconType == "builtin")
+            {
+                if (ProviderCatalog::FindById(rawIconVal) != nullptr)
+                {
+                    acc.iconType = "builtin";
+                    acc.iconValue = rawIconVal;
+                }
+            }
+            else if (allowLocalIconCache && (rawIconType == "local" || rawIconType == "remote"))
+            {
+                if (IconService::IsSafeCachedIconFilename(rawIconVal))
+                {
+                    acc.iconType = rawIconType;
+                    acc.iconValue = rawIconVal;
+                    if (rawIconType == "remote")
+                        acc.iconSourceUrl = rawIconUrl;
+                }
+            }
+
             if (acc.colorHex.empty()) acc.colorHex = PickDefaultAccentHex(acc.DisplayTitle());
 
             acc.createdAt = entry.GetInt("createdAt", GetCurrentUnixTimeSeconds());
@@ -817,6 +581,7 @@ namespace Lan2FA::Core
                 if (!secretBytes.empty())
                 {
                     acc.secretBase32 = Base32::Encode(secretBytes, false);
+                    SecureZeroMemory(secretBytes.data(), secretBytes.size());
                     if (acc.issuer.empty())
                     {
                         size_t colon = acc.name.find(':');
@@ -836,6 +601,10 @@ namespace Lan2FA::Core
             }
         }
 
+        if (!payloadBytes->empty())
+            SecureZeroMemory(payloadBytes->data(), payloadBytes->size());
+        if (!encodedData.empty())
+            SecureZeroMemory(encodedData.data(), encodedData.size());
         return results;
     }
 
@@ -849,6 +618,7 @@ namespace Lan2FA::Core
 
             std::vector<uint8_t> entry;
             WriteBytesField(entry, 1, secret->data(), secret->size());
+            if (!secret->empty()) SecureZeroMemory(secret->data(), secret->size());
             if (!acc.name.empty())
                 WriteBytesField(entry, 2, reinterpret_cast<const uint8_t*>(acc.name.data()), acc.name.size());
             if (!acc.issuer.empty())
@@ -875,6 +645,7 @@ namespace Lan2FA::Core
             }
 
             WriteBytesField(root, 1, entry.data(), entry.size());
+            if (!entry.empty()) SecureZeroMemory(entry.data(), entry.size());
         }
 
         // version = 1, batch_size = 1, batch_index = 0
@@ -882,7 +653,11 @@ namespace Lan2FA::Core
         WriteTag(root, 3, 0); WriteVarint(root, 1);
         WriteTag(root, 4, 0); WriteVarint(root, 0);
 
-        return "otpauth-migration://offline?data=" + UrlEncode(Base64Encode(root.data(), root.size()));
+        std::string b64 = Base64Encode(root.data(), root.size());
+        if (!root.empty()) SecureZeroMemory(root.data(), root.size());
+        std::string out = "otpauth-migration://offline?data=" + UrlEncode(b64);
+        if (!b64.empty()) SecureZeroMemory(b64.data(), b64.size());
+        return out;
     }
 
     std::string OtpUriParser::BuildOtpAuthUri(const OtpAccount& acc)
@@ -913,11 +688,10 @@ namespace Lan2FA::Core
         return oss.str();
     }
 
-    std::vector<OtpAccount> OtpUriParser::ParseJsonAccounts(std::string_view jsonText)
+    std::vector<OtpAccount> OtpUriParser::ParseJsonAccounts(std::string_view jsonText, bool allowLocalIconCache)
     {
         std::vector<OtpAccount> out;
-        JsonParser parser{ jsonText, 0 };
-        auto root = parser.ParseValue();
+        auto root = JsonMini::Parse(jsonText);
         if (!root) return out;
 
         const JsonArray* entries = nullptr;
@@ -943,7 +717,7 @@ namespace Lan2FA::Core
         if (!entries) return out;
         for (const auto& item : *entries)
         {
-            if (auto acc = AccountFromJsonEntry(item))
+            if (auto acc = AccountFromJsonEntry(item, allowLocalIconCache))
                 out.push_back(std::move(*acc));
         }
         return out;
@@ -1072,17 +846,22 @@ namespace Lan2FA::Core
         std::string_view jsonText,
         std::vector<OtpAccount>& outAccounts,
         std::vector<DeletedAccountTombstone>& outTombstones,
-        SyncLockMode& outLockMode)
+        SyncLockMode& outLockMode,
+        bool allowLocalIconCache)
     {
         outAccounts.clear();
         outTombstones.clear();
         outLockMode = SyncLockMode::None;
 
-        JsonParser parser{ jsonText, 0 };
-        auto root = parser.ParseValue();
+        auto root = JsonMini::Parse(jsonText);
         if (!root) return false;
 
-        if (root->IsObject())
+        const JsonArray* entries = nullptr;
+        if (root->IsArray())
+        {
+            entries = &root->AsArray();
+        }
+        else if (root->IsObject())
         {
             bool lockEnabled = root->GetBool("lockEnabled", false);
             std::string lockModeStr = root->GetString("lockMode");
@@ -1098,9 +877,29 @@ namespace Lan2FA::Core
                         outTombstones.push_back({ std::move(id), ts });
                 }
             }
+
+            if (auto* accs = root->Find("accounts"); accs && accs->IsArray())
+                entries = &accs->AsArray();
+            else if (auto* services = root->Find("services"); services && services->IsArray())
+                entries = &services->AsArray();
+            else if (auto* items = root->Find("entries"); items && items->IsArray())
+                entries = &items->AsArray();
+            else if (auto* db = root->Find("db"); db && db->IsObject())
+            {
+                if (auto* dbEntries = db->Find("entries"); dbEntries && dbEntries->IsArray())
+                    entries = &dbEntries->AsArray();
+            }
         }
 
-        outAccounts = ParseJsonAccounts(jsonText);
+        if (entries)
+        {
+            outAccounts.reserve(entries->size());
+            for (const auto& item : *entries)
+            {
+                if (auto acc = AccountFromJsonEntry(item, allowLocalIconCache))
+                    outAccounts.push_back(std::move(*acc));
+            }
+        }
         return true;
     }
 
@@ -1128,6 +927,7 @@ namespace Lan2FA::Core
         oss << "  \"useWindowsHello\": " << (s.useWindowsHello ? "true" : "false") << ",\n";
         oss << "  \"passwordSaltHex\": " << EscapeJsonString(s.passwordSaltHex) << ",\n";
         oss << "  \"passwordHashHex\": " << EscapeJsonString(s.passwordHashHex) << ",\n";
+        oss << "  \"passwordKdfIterations\": " << s.passwordKdfIterations << ",\n";
         oss << "  \"autoLockMinutes\": " << s.autoLockMinutes << ",\n";
         oss << "  \"syncEnabled\": " << (s.syncEnabled ? "true" : "false") << ",\n";
         oss << "  \"syncProviderMode\": " << s.syncProviderMode << ",\n";
@@ -1140,7 +940,20 @@ namespace Lan2FA::Core
         oss << "  \"syncRemoteLockRequired\": " << (s.syncRemoteLockRequired ? "true" : "false") << ",\n";
         oss << "  \"syncRemoteLockMode\": " << s.syncRemoteLockMode << ",\n";
         oss << "  \"syncLastRevision\": " << s.syncLastRevision << ",\n";
-        oss << "  \"syncLastTime\": " << s.syncLastTime << "\n";
+        oss << "  \"syncLastTime\": " << s.syncLastTime << ",\n";
+        oss << "  \"localLockSetAt\": " << s.localLockSetAt << ",\n";
+        oss << "  \"lastHandledResetAt\": " << s.lastHandledResetAt << ",\n";
+        oss << "  \"syncResetAtByAccount\": {";
+        bool firstReset = true;
+        for (const auto& [k, v] : s.syncResetAtByAccount)
+        {
+            if (v <= 0) continue;
+            if (!firstReset) oss << ",";
+            oss << "\n    " << EscapeJsonString(k) << ": " << v;
+            firstReset = false;
+        }
+        if (!firstReset) oss << "\n  ";
+        oss << "}\n";
         oss << "}\n";
         return oss.str();
     }
@@ -1148,8 +961,7 @@ namespace Lan2FA::Core
     AppSettings OtpUriParser::DeserializeSettings(std::string_view jsonText)
     {
         AppSettings s;
-        JsonParser parser{ jsonText, 0 };
-        auto root = parser.ParseValue();
+        auto root = JsonMini::Parse(jsonText);
         if (!root || !root->IsObject()) return s;
         s.theme = std::clamp(static_cast<int>(root->GetInt("theme", 0)), 0, 2);
         s.backdrop = std::clamp(static_cast<int>(root->GetInt("backdrop", 0)), 0, 2);
@@ -1161,6 +973,8 @@ namespace Lan2FA::Core
         s.useWindowsHello = root->GetBool("useWindowsHello", false);
         s.passwordSaltHex = root->GetString("passwordSaltHex");
         s.passwordHashHex = root->GetString("passwordHashHex");
+        int64_t kdfIter = root->GetInt("passwordKdfIterations", 200000);
+        s.passwordKdfIterations = (kdfIter >= 10000 && kdfIter <= 5000000) ? static_cast<uint32_t>(kdfIter) : 200000u;
         int autoLock = static_cast<int>(root->GetInt("autoLockMinutes", 0));
         if (autoLock == -1 || autoLock == 0 || autoLock == 1 || autoLock == 5 || autoLock == 15)
             s.autoLockMinutes = autoLock;
@@ -1180,18 +994,31 @@ namespace Lan2FA::Core
         s.syncRemoteLockMode = std::clamp(static_cast<int>(root->GetInt("syncRemoteLockMode", defaultLockMode)), 0, 2);
         s.syncLastRevision = std::max<int64_t>(0, root->GetInt("syncLastRevision", 0));
         s.syncLastTime = std::max<int64_t>(0, root->GetInt("syncLastTime", 0));
+        s.localLockSetAt = std::max<int64_t>(0, root->GetInt("localLockSetAt", 0));
+        s.lastHandledResetAt = std::max<int64_t>(0, root->GetInt("lastHandledResetAt", 0));
+        if (const auto* mapVal = root->Find("syncResetAtByAccount"); mapVal && mapVal->IsObject())
+        {
+            for (const auto& [k, v] : mapVal->AsObject())
+            {
+                if (!k.empty() && v.IsInt())
+                {
+                    int64_t ts = std::max<int64_t>(0, std::get<int64_t>(v.data));
+                    if (ts > 0) s.syncResetAtByAccount[k] = ts;
+                }
+            }
+        }
         return s;
     }
 
     std::string OtpUriParser::SerializeSyncCredentials(const SyncCredentials& c)
     {
+        // Security: NEVER persist plaintext syncPassword / app lock password on disk!
         std::ostringstream oss;
         oss << "{\n";
         oss << "  \"accessToken\": " << EscapeJsonString(c.accessToken) << ",\n";
         oss << "  \"refreshToken\": " << EscapeJsonString(c.refreshToken) << ",\n";
         oss << "  \"tokenExpiresAt\": " << c.tokenExpiresAt << ",\n";
         oss << "  \"apiKey\": " << EscapeJsonString(c.apiKey) << ",\n";
-        oss << "  \"syncPassword\": " << EscapeJsonString(c.syncPassword) << ",\n";
         oss << "  \"vaultKey\": " << EscapeJsonString(c.vaultKey) << "\n";
         oss << "}\n";
         return oss.str();
@@ -1200,14 +1027,13 @@ namespace Lan2FA::Core
     SyncCredentials OtpUriParser::DeserializeSyncCredentials(std::string_view jsonText)
     {
         SyncCredentials c;
-        JsonParser parser{ jsonText, 0 };
-        auto root = parser.ParseValue();
+        auto root = JsonMini::Parse(jsonText);
         if (!root || !root->IsObject()) return c;
         c.accessToken = root->GetString("accessToken");
         c.refreshToken = root->GetString("refreshToken");
         c.tokenExpiresAt = root->GetInt("tokenExpiresAt", 0);
         c.apiKey = root->GetString("apiKey");
-        c.syncPassword = root->GetString("syncPassword");
+        // Security: intentionally ignore any legacy persisted "syncPassword" field
         c.vaultKey = root->GetString("vaultKey");
         return c;
     }

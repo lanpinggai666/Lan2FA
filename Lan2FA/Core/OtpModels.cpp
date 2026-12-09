@@ -10,9 +10,85 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <random>
 
 namespace Lan2FA::Core
 {
+    namespace
+    {
+        std::string NormalizeScopePart(std::string_view sv)
+        {
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+            while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '/')) sv.remove_suffix(1);
+            std::string out;
+            out.reserve(sv.size());
+            for (char c : sv)
+                out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            return out;
+        }
+    }
+
+    std::string AppSettings::BuildSyncResetScopeKey(
+        std::string_view serverUrlOverride,
+        std::string_view emailOverride) const
+    {
+        std::string serverPart = !serverUrlOverride.empty()
+            ? NormalizeScopePart(serverUrlOverride)
+            : (syncProviderMode == static_cast<int>(SyncProviderMode::SelfHosted)
+                ? NormalizeScopePart(syncServerUrl)
+                : std::string("official"));
+        if (serverPart.empty()) serverPart = "default";
+
+        std::string emailPart = !emailOverride.empty()
+            ? NormalizeScopePart(emailOverride)
+            : NormalizeScopePart(syncAccountEmail);
+        return emailPart.empty() ? (serverPart + "|_device") : (serverPart + "|" + emailPart);
+    }
+
+    int64_t AppSettings::GetLastHandledResetAt(
+        std::string_view serverUrlOverride,
+        std::string_view emailOverride) const
+    {
+        std::string key = BuildSyncResetScopeKey(serverUrlOverride, emailOverride);
+        auto it = syncResetAtByAccount.find(key);
+        if (it != syncResetAtByAccount.end())
+            return std::max<int64_t>(0, it->second);
+        // Only fall back to unscoped lastHandledResetAt when no per-account map exists yet
+        if (syncResetAtByAccount.empty())
+            return std::max<int64_t>(0, lastHandledResetAt);
+        return 0;
+    }
+
+    void AppSettings::SetLastHandledResetAt(
+        int64_t ts,
+        std::string_view serverUrlOverride,
+        std::string_view emailOverride)
+    {
+        ts = std::max<int64_t>(0, ts);
+        lastHandledResetAt = ts;
+        std::string key = BuildSyncResetScopeKey(serverUrlOverride, emailOverride);
+        if (ts > 0)
+        {
+            syncResetAtByAccount[key] = ts;
+            if (syncResetAtByAccount.size() > 32)
+            {
+                // Cap map size by erasing oldest timestamps except current active key
+                auto minIt = syncResetAtByAccount.begin();
+                for (auto it = syncResetAtByAccount.begin(); it != syncResetAtByAccount.end(); ++it)
+                {
+                    if (it->first != key && (minIt->first == key || it->second < minIt->second))
+                        minIt = it;
+                }
+                if (minIt != syncResetAtByAccount.end() && minIt->first != key)
+                    syncResetAtByAccount.erase(minIt);
+            }
+        }
+        else
+        {
+            syncResetAtByAccount.erase(key);
+        }
+    }
+
     std::string OtpAccount::DedupKey() const
     {
         std::string normSecret;
@@ -27,6 +103,15 @@ namespace Lan2FA::Core
         return normSecret + "|" + std::to_string(static_cast<int>(type)) + "|" +
                std::to_string(static_cast<int>(algorithm)) + "|" + std::to_string(digits) + "|" +
                std::to_string(period) + "|" + (isSteam ? "1" : "0");
+    }
+
+    void OtpAccount::ClearSecure()
+    {
+        if (!secretBase32.empty())
+        {
+            SecureZeroMemory(secretBase32.data(), secretBase32.size());
+            secretBase32.clear();
+        }
     }
 
     void SyncCredentials::ClearSecure()
@@ -69,12 +154,24 @@ namespace Lan2FA::Core
     std::string GenerateUuidV4()
     {
         std::array<uint8_t, 16> bytes{};
-        if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         {
-            auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-            for (size_t i = 0; i < 16; ++i)
+            // Fallback CSPRNG mixing OS entropy sources rather than raw timestamp alone
+            std::random_device rd;
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            uint64_t mix = static_cast<uint64_t>(qpc.QuadPart) ^
+                (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
+                static_cast<uint64_t>(GetCurrentThreadId()) ^
+                static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            for (size_t i = 0; i < 16; i += 4)
             {
-                bytes[i] = static_cast<uint8_t>((now >> ((i % 8) * 8)) ^ (i * 31 + 17));
+                uint32_t r = rd() ^ static_cast<uint32_t>(mix >> ((i % 2) * 32));
+                mix = mix * 6364136223846793005ULL + 1442695040888963407ULL;
+                bytes[i + 0] = static_cast<uint8_t>(r & 0xFFu);
+                bytes[i + 1] = static_cast<uint8_t>((r >> 8) & 0xFFu);
+                bytes[i + 2] = static_cast<uint8_t>((r >> 16) & 0xFFu);
+                bytes[i + 3] = static_cast<uint8_t>((r >> 24) & 0xFFu);
             }
         }
         bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0F) | 0x40);

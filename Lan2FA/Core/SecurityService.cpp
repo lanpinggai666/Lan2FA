@@ -108,12 +108,15 @@ namespace Lan2FA::Core
     bool SecurityService::HashPassword(
         std::string_view password,
         std::string& outSaltHex,
-        std::string& outHashHex)
+        std::string& outHashHex,
+        uint32_t iterations)
     {
         outSaltHex.clear();
         outHashHex.clear();
         if (password.size() < static_cast<size_t>(kMinPasswordLength))
             return false;
+        if (iterations < 10000u || iterations > 5000000u)
+            iterations = kPbkdf2Iterations;
 
         std::array<uint8_t, kSaltBytes> salt{};
         NTSTATUS st = BCryptGenRandom(
@@ -126,7 +129,7 @@ namespace Lan2FA::Core
         std::array<uint8_t, kHashBytes> hash{};
         bool ok = DerivePbkdf2Sha256(
             password, salt.data(), salt.size(),
-            static_cast<uint32_t>(kPbkdf2Iterations),
+            iterations,
             hash.data(), hash.size());
         if (ok)
         {
@@ -142,22 +145,27 @@ namespace Lan2FA::Core
     bool SecurityService::VerifyPassword(
         std::string_view password,
         std::string_view saltHex,
-        std::string_view expectedHashHex)
+        std::string_view expectedHashHex,
+        uint32_t iterations)
     {
         if (password.empty()) return false;
+        if (iterations < 10000u || iterations > 5000000u)
+            return false;
 
         std::array<uint8_t, kSaltBytes> salt{};
         std::array<uint8_t, kHashBytes> expected{};
         if (!HexToBytes(saltHex, salt.data(), salt.size()) ||
             !HexToBytes(expectedHashHex, expected.data(), expected.size()))
         {
+            SecureZeroMemory(salt.data(), salt.size());
+            SecureZeroMemory(expected.data(), expected.size());
             return false;
         }
 
         std::array<uint8_t, kHashBytes> derived{};
         bool ok = DerivePbkdf2Sha256(
             password, salt.data(), salt.size(),
-            static_cast<uint32_t>(kPbkdf2Iterations),
+            iterations,
             derived.data(), derived.size());
         if (!ok)
         {

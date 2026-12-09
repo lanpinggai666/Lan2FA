@@ -10,7 +10,9 @@ namespace winrt::Lan2FA::implementation
     {
         AccountItem() = default;
         explicit AccountItem(::Lan2FA::Core::OtpAccount const& account, bool isDarkTheme = false);
+        ~AccountItem();
 
+        void ClearSecrets();
         void UpdateFromModel(::Lan2FA::Core::OtpAccount const& account);
         void SetDarkTheme(bool isDarkTheme);
         void Tick(double unixTimeDouble, bool hideCodesGlobally, bool showNextCode);

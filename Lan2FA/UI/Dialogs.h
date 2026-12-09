@@ -86,7 +86,9 @@ namespace Lan2FA::UI
         std::string& outNewHashHex,
         uint32_t& outNewKdfIterations,
         std::string* outRawNewPassword = nullptr,
-        std::string* outRawCurrentPassword = nullptr);
+        std::string* outRawCurrentPassword = nullptr,
+        std::string forgetServerBaseUrl = {},
+        bool* outCheckCloudReset = nullptr);
 
     // Verifies user identity via Windows Hello and/or App Password before sensitive actions.
     winrt::Windows::Foundation::IAsyncOperation<bool> ShowVerifyIdentityDialogAsync(
@@ -96,7 +98,9 @@ namespace Lan2FA::UI
         Lan2FA::Core::AppSettings const& settings,
         winrt::hstring reason,
         std::string* outVerifiedAppPassword = nullptr,
-        bool forceAppPassword = false);
+        bool forceAppPassword = false,
+        std::string forgetServerBaseUrl = {},
+        bool* outCheckCloudReset = nullptr);
 
     // Fluent Dialog: Set & confirm encryption password for exporting an encrypted ".lanp" backup.
     winrt::Windows::Foundation::IAsyncOperation<bool> ShowExportPasswordDialogAsync(
@@ -123,7 +127,9 @@ namespace Lan2FA::UI
         winrt::hstring fieldLabel = L"",
         std::string verifyLocalSaltHex = {},
         std::string verifyLocalHashHex = {},
-        uint32_t verifyLocalKdfIterations = Lan2FA::Core::SecurityService::kLegacyPbkdf2Iterations);
+        uint32_t verifyLocalKdfIterations = Lan2FA::Core::SecurityService::kLegacyPbkdf2Iterations,
+        std::string forgetServerBaseUrl = {},
+        bool* outCheckCloudReset = nullptr);
 
     // Fluent Dialog: Present an available update (Microsoft Store or Installer) with release notes.
     // Returns: 1 = Primary action (Update / Download & Install), 2 = Secondary action (Open Store / Release Page), 0 = Later

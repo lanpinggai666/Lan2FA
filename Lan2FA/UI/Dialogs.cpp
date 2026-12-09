@@ -45,6 +45,62 @@ namespace Lan2FA::UI
             return std::min(30, 2 << shift); // 2, 4, 8, 16, 30s
         }
 
+        void AppendForgetPasswordControls(
+            StackPanel const& panel,
+            std::string const& forgetServerBaseUrl,
+            bool* outCheckCloudReset,
+            ContentDialog const& dialog,
+            TextBlock const& errText)
+        {
+            if (outCheckCloudReset) *outCheckCloudReset = false;
+            if (forgetServerBaseUrl.empty()) return;
+
+            std::string testUrl, testErr;
+            if (!SyncService::BuildForgetUrl(forgetServerBaseUrl, "sync", testUrl, testErr))
+                return;
+
+            StackPanel linkRow;
+            linkRow.Orientation(Orientation::Vertical);
+            linkRow.Spacing(2);
+
+            HyperlinkButton forgetBtn;
+            forgetBtn.Content(box_value(L"忘记密码 / 重置全平台应用锁"));
+            forgetBtn.FontSize(12);
+            forgetBtn.Padding({ 0, 2, 0, 2 });
+            linkRow.Children().Append(forgetBtn);
+
+            HyperlinkButton recheckBtn;
+            recheckBtn.Content(box_value(L"我已完成重置，立即检查云端状态"));
+            recheckBtn.FontSize(12);
+            recheckBtn.Padding({ 0, 2, 0, 2 });
+            recheckBtn.Visibility(errText.Visibility());
+            if (outCheckCloudReset)
+                linkRow.Children().Append(recheckBtn);
+
+            forgetBtn.Click([forgetServerBaseUrl, errText, recheckBtn, hasRecheck = (outCheckCloudReset != nullptr)](
+                                winrt::Windows::Foundation::IInspectable const&, RoutedEventArgs const&) {
+                std::string err;
+                if (!SyncService::OpenServerForgetPage(forgetServerBaseUrl, "sync", err))
+                {
+                    errText.Text(hstring(Utf8ToWide(err)));
+                    errText.Visibility(Visibility::Visible);
+                    return;
+                }
+                if (hasRecheck)
+                    recheckBtn.Visibility(Visibility::Visible);
+            });
+
+            if (outCheckCloudReset)
+            {
+                recheckBtn.Click([outCheckCloudReset, dialog](winrt::Windows::Foundation::IInspectable const&, RoutedEventArgs const&) {
+                    *outCheckCloudReset = true;
+                    dialog.Hide();
+                });
+            }
+
+            panel.Children().Append(linkRow);
+        }
+
         winrt::Windows::UI::Color ParseHexColor(const std::string& hex)
         {
             if (hex.size() == 7 && hex[0] == '#')
@@ -1228,8 +1284,11 @@ namespace Lan2FA::UI
         std::string& outNewHashHex,
         uint32_t& outNewKdfIterations,
         std::string* outRawNewPassword,
-        std::string* outRawCurrentPassword)
+        std::string* outRawCurrentPassword,
+        std::string forgetServerBaseUrl,
+        bool* outCheckCloudReset)
     {
+        if (outCheckCloudReset) *outCheckCloudReset = false;
         if (outRawNewPassword) outRawNewPassword->clear();
         if (outRawCurrentPassword) outRawCurrentPassword->clear();
         outNewKdfIterations = SecurityService::kPbkdf2Iterations;
@@ -1269,6 +1328,9 @@ namespace Lan2FA::UI
         errText.Visibility(Visibility::Collapsed);
         errText.TextWrapping(TextWrapping::Wrap);
         panel.Children().Append(errText);
+
+        if (requireCurrentPassword)
+            AppendForgetPasswordControls(panel, forgetServerBaseUrl, outCheckCloudReset, dialog, errText);
 
         dialog.Content(panel);
 
@@ -1422,8 +1484,11 @@ namespace Lan2FA::UI
         AppSettings const& settings,
         hstring reason,
         std::string* outVerifiedAppPassword,
-        bool forceAppPassword)
+        bool forceAppPassword,
+        std::string forgetServerBaseUrl,
+        bool* outCheckCloudReset)
     {
+        if (outCheckCloudReset) *outCheckCloudReset = false;
         if (outVerifiedAppPassword) outVerifiedAppPassword->clear();
         if (!settings.IsSecurityActive() && !forceAppPassword)
             co_return true;
@@ -1467,6 +1532,8 @@ namespace Lan2FA::UI
         errText.Foreground(SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(255, 224, 52, 60)));
         errText.Visibility(Visibility::Collapsed);
         panel.Children().Append(errText);
+
+        AppendForgetPasswordControls(panel, forgetServerBaseUrl, outCheckCloudReset, dialog, errText);
 
         dialog.Content(panel);
 
@@ -1777,8 +1844,11 @@ namespace Lan2FA::UI
         hstring fieldLabel,
         std::string verifyLocalSaltHex,
         std::string verifyLocalHashHex,
-        uint32_t verifyLocalKdfIterations)
+        uint32_t verifyLocalKdfIterations,
+        std::string forgetServerBaseUrl,
+        bool* outCheckCloudReset)
     {
+        if (outCheckCloudReset) *outCheckCloudReset = false;
         outPassword.clear();
 
         std::wstring labelW = fieldLabel.empty()
@@ -1833,6 +1903,9 @@ namespace Lan2FA::UI
             errText.Visibility(Visibility::Collapsed);
         }
         panel.Children().Append(errText);
+
+        if (!isCreatingNew)
+            AppendForgetPasswordControls(panel, forgetServerBaseUrl, outCheckCloudReset, dialog, errText);
 
         dialog.Content(panel);
 

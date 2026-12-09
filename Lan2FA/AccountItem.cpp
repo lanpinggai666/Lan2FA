@@ -26,6 +26,25 @@ namespace winrt::Lan2FA::implementation
         UpdateFromModel(account);
     }
 
+    AccountItem::~AccountItem()
+    {
+        ClearSecrets();
+    }
+
+    void AccountItem::ClearSecrets()
+    {
+        if (!m_decodedSecret.empty())
+        {
+            SecureZeroMemory(m_decodedSecret.data(), m_decodedSecret.size());
+            m_decodedSecret.clear();
+            m_decodedSecret.shrink_to_fit();
+        }
+        m_account.ClearSecure();
+        m_rawCode = L"";
+        m_displayCode = L"";
+        m_nextCodeHint = L"";
+    }
+
     void AccountItem::SetDarkTheme(bool isDarkTheme)
     {
         if (m_isDarkTheme == isDarkTheme) return;
@@ -208,6 +227,12 @@ namespace winrt::Lan2FA::implementation
 
     void AccountItem::UpdateFromModel(OtpAccount const& account)
     {
+        if (!m_decodedSecret.empty())
+        {
+            SecureZeroMemory(m_decodedSecret.data(), m_decodedSecret.size());
+            m_decodedSecret.clear();
+        }
+        m_account.ClearSecure();
         m_account = account;
         auto decoded = Base32::Decode(account.secretBase32);
         m_decodedSecret = decoded ? std::move(*decoded) : std::vector<uint8_t>{};

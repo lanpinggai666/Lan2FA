@@ -616,6 +616,7 @@
                                     <TextBlock x:Name="SyncStatusSubtitle" Text="未连接" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                    <HyperlinkButton x:Name="SyncForgotAccountLink" Content="忘记密码？" FontSize="12" VerticalAlignment="Center" Click="SyncForgotAccount_Click" />
                                     <Button x:Name="SyncConnectButton" Content="网页登录" Style="{StaticResource AccentButtonStyle}" Click="SyncConnect_Click" />
                                     <Button x:Name="SyncCancelButton" Content="取消" Click="SyncCancelOAuth_Click" Visibility="Collapsed" />
                                     <Button x:Name="SyncNowButton" Content="立即同步" Style="{StaticResource AccentButtonStyle}" Click="SyncNow_Click" Visibility="Collapsed" />
@@ -1007,6 +1008,24 @@
                         HorizontalAlignment="Center"
                         TextWrapping="Wrap"
                         Visibility="Collapsed" />
+
+                    <StackPanel x:Name="LockResetPanel" Spacing="2" HorizontalAlignment="Center" Visibility="Visible">
+                        <HyperlinkButton
+                            x:Name="LockForgetLinkButton"
+                            Content="忘记密码 / 重置全平台应用锁"
+                            FontSize="12"
+                            Padding="4,2"
+                            HorizontalAlignment="Center"
+                            Click="LockForget_Click" />
+                        <HyperlinkButton
+                            x:Name="LockCheckResetButton"
+                            Content="我已在网页重置，检查并解锁"
+                            FontSize="12"
+                            Padding="4,2"
+                            HorizontalAlignment="Center"
+                            Visibility="Collapsed"
+                            Click="LockCheckReset_Click" />
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </Grid>

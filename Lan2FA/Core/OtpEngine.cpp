@@ -83,7 +83,11 @@ namespace Lan2FA::Core
 
             BCRYPT_HASH_HANDLE hHash = nullptr;
             if (BCryptCreateHash(alg.handle, &hHash, objPtr, alg.objSize, keyPtr, static_cast<ULONG>(keyLen), 0) < 0)
+            {
+                SecureZeroMemory(stackObj, sizeof(stackObj));
+                if (!heapObj.empty()) SecureZeroMemory(heapObj.data(), heapObj.size());
                 return 0;
+            }
 
             uint8_t dummyMsg = 0;
             PUCHAR msgPtr = (message && messageLen > 0) ? const_cast<PUCHAR>(message) : &dummyMsg;
@@ -95,6 +99,8 @@ namespace Lan2FA::Core
                 written = alg.hashLen;
             }
             BCryptDestroyHash(hHash);
+            SecureZeroMemory(stackObj, sizeof(stackObj));
+            if (!heapObj.empty()) SecureZeroMemory(heapObj.data(), heapObj.size());
             return written;
         }
     }
@@ -129,16 +135,25 @@ namespace Lan2FA::Core
 
         uint8_t hmac[64]{};
         size_t hmacLen = ComputeHmacInto(algorithm, secret, secretLen, counterBytes, sizeof(counterBytes), hmac, sizeof(hmac));
-        if (hmacLen < 20) return {};
+        if (hmacLen < 20)
+        {
+            SecureZeroMemory(hmac, sizeof(hmac));
+            return {};
+        }
 
         size_t offset = hmac[hmacLen - 1] & 0x0Fu;
-        if (offset + 4 > hmacLen) return {};
+        if (offset + 4 > hmacLen)
+        {
+            SecureZeroMemory(hmac, sizeof(hmac));
+            return {};
+        }
 
         uint32_t binary =
             ((static_cast<uint32_t>(hmac[offset]) & 0x7Fu) << 24) |
             ((static_cast<uint32_t>(hmac[offset + 1]) & 0xFFu) << 16) |
             ((static_cast<uint32_t>(hmac[offset + 2]) & 0xFFu) << 8) |
             (static_cast<uint32_t>(hmac[offset + 3]) & 0xFFu);
+        SecureZeroMemory(hmac, sizeof(hmac));
 
         if (isSteam)
         {
@@ -189,7 +204,9 @@ namespace Lan2FA::Core
         int64_t step = (unixTimeSeconds / period) + stepOffset;
         if (step < 0) step = 0;
 
-        return GenerateHotp(secret->data(), secret->size(), static_cast<uint64_t>(step), account.algorithm, account.digits, account.isSteam);
+        std::string code = GenerateHotp(secret->data(), secret->size(), static_cast<uint64_t>(step), account.algorithm, account.digits, account.isSteam);
+        if (!secret->empty()) SecureZeroMemory(secret->data(), secret->size());
+        return code;
     }
 
     std::string OtpEngine::GenerateCode(const OtpAccount& account, int64_t unixTimeSeconds)
@@ -198,7 +215,9 @@ namespace Lan2FA::Core
         {
             auto secret = Base32::Decode(account.secretBase32);
             if (!secret) return {};
-            return GenerateHotp(secret->data(), secret->size(), account.counter, account.algorithm, account.digits, account.isSteam);
+            std::string code = GenerateHotp(secret->data(), secret->size(), account.counter, account.algorithm, account.digits, account.isSteam);
+            if (!secret->empty()) SecureZeroMemory(secret->data(), secret->size());
+            return code;
         }
         return GenerateTotp(account, unixTimeSeconds, 0);
     }
@@ -209,7 +228,9 @@ namespace Lan2FA::Core
         {
             auto secret = Base32::Decode(account.secretBase32);
             if (!secret) return {};
-            return GenerateHotp(secret->data(), secret->size(), account.counter + 1, account.algorithm, account.digits, account.isSteam);
+            std::string code = GenerateHotp(secret->data(), secret->size(), account.counter + 1, account.algorithm, account.digits, account.isSteam);
+            if (!secret->empty()) SecureZeroMemory(secret->data(), secret->size());
+            return code;
         }
         return GenerateTotp(account, unixTimeSeconds, 1);
     }

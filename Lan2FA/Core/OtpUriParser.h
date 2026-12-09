@@ -35,9 +35,10 @@ namespace Lan2FA::Core
             std::string_view jsonText,
             std::vector<OtpAccount>& outAccounts,
             std::vector<DeletedAccountTombstone>& outTombstones,
-            SyncLockMode& outLockMode);
+            SyncLockMode& outLockMode,
+            bool allowLocalIconCache = false);
         static std::string ExportAccountsToUriList(const std::vector<OtpAccount>& accounts);
-        static std::vector<OtpAccount> ParseJsonAccounts(std::string_view jsonText);
+        static std::vector<OtpAccount> ParseJsonAccounts(std::string_view jsonText, bool allowLocalIconCache = false);
 
         // Settings & Sync credentials JSON helpers
         static std::string SerializeSettings(const AppSettings& settings);

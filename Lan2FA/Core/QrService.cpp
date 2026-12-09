@@ -91,6 +91,8 @@ namespace Lan2FA::Core
                     std::string payload(reinterpret_cast<const char*>(data.payload), static_cast<size_t>(data.payload_len));
                     AddUnique(out, seen, std::move(payload));
                 }
+                SecureZeroMemory(&data, sizeof(data));
+                SecureZeroMemory(&code, sizeof(code));
             }
         }
 
@@ -207,7 +209,14 @@ namespace Lan2FA::Core
     std::vector<std::string> QrService::DecodeBgra32(
         const uint8_t* bgra, int width, int height, int strideBytes, bool deepFullScreenScan)
     {
-        if (!bgra || width <= 0 || height <= 0 || strideBytes < width * 4) return {};
+        constexpr int kMaxDecodeDim = 8192;
+        constexpr uint64_t kMaxDecodePixels = 33554432ULL; // 32M pixels cap
+        if (!bgra || width <= 0 || height <= 0 || width > kMaxDecodeDim || height > kMaxDecodeDim)
+            return {};
+        if (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxDecodePixels)
+            return {};
+        if (static_cast<int64_t>(strideBytes) < static_cast<int64_t>(width) * 4)
+            return {};
 
         std::vector<uint8_t> gray(static_cast<size_t>(width) * height);
         for (int y = 0; y < height; ++y)
@@ -246,21 +255,47 @@ namespace Lan2FA::Core
                     if (SUCCEEDED(decoder->GetFrame(0, &frame)))
                     {
                         UINT w = 0, h = 0;
+                        // Guard against image decompression bombs: reject >16384px, downscale >4096px before pixel copy
                         if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 16384 && h <= 16384)
                         {
-                            Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-                            if (SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
-                                SUCCEEDED(converter->Initialize(
-                                    frame.Get(), GUID_WICPixelFormat32bppBGRA,
-                                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+                            Microsoft::WRL::ComPtr<IWICBitmapSource> src = frame;
+                            constexpr UINT kMaxTargetDim = 4096;
+                            if (w > kMaxTargetDim || h > kMaxTargetDim)
                             {
-                                img.width = static_cast<int>(w);
-                                img.height = static_cast<int>(h);
-                                UINT stride = w * 4;
-                                img.pixels.resize(static_cast<size_t>(stride) * h);
-                                if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(img.pixels.size()), img.pixels.data())))
+                                double scale = static_cast<double>(kMaxTargetDim) / static_cast<double>(std::max(w, h));
+                                UINT nw = std::max<UINT>(1, static_cast<UINT>(w * scale + 0.5));
+                                UINT nh = std::max<UINT>(1, static_cast<UINT>(h * scale + 0.5));
+                                Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+                                if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+                                    SUCCEEDED(scaler->Initialize(frame.Get(), nw, nh, WICBitmapInterpolationModeFant)))
                                 {
-                                    img = {};
+                                    src = scaler;
+                                    w = nw;
+                                    h = nh;
+                                }
+                                else
+                                {
+                                    w = 0;
+                                    h = 0;
+                                }
+                            }
+
+                            if (w > 0 && h > 0 && static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= 16777216ULL)
+                            {
+                                Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+                                if (SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+                                    SUCCEEDED(converter->Initialize(
+                                        src.Get(), GUID_WICPixelFormat32bppBGRA,
+                                        WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+                                {
+                                    img.width = static_cast<int>(w);
+                                    img.height = static_cast<int>(h);
+                                    UINT stride = w * 4;
+                                    img.pixels.resize(static_cast<size_t>(stride) * h);
+                                    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(img.pixels.size()), img.pixels.data())))
+                                    {
+                                        img = {};
+                                    }
                                 }
                             }
                         }
@@ -284,11 +319,13 @@ namespace Lan2FA::Core
     {
         if (!hbmp) return {};
         BITMAP bm{};
-        if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+        if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight == 0 || bm.bmHeight == INT_MIN)
             return {};
 
         int w = bm.bmWidth;
-        int h = std::abs(bm.bmHeight);
+        int h = (bm.bmHeight < 0) ? -bm.bmHeight : bm.bmHeight;
+        if (w > 8192 || h > 8192 || static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 33554432ULL)
+            return {};
 
         BITMAPINFO bi{};
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
